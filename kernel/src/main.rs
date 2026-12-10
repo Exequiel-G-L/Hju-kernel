@@ -6,7 +6,7 @@ use egl_format::{
 };
 use egl_kernel::{
     acpi, apic, heap, memory,
-    paging::{MapError, PageFlags},
+    paging::{MapError, PAGE_SIZE, PageFlags},
 };
 
 #[global_allocator]
@@ -211,11 +211,54 @@ fn activate_kernel_root(
                             serial::write(b"CPU Local APIC physical base: 0x");
                             serial::write_hex(state.physical_base);
                             serial::write(b"\r\n");
-                            if apic::validate_madt_address(state, madt.local_apic_address).is_err()
-                            {
-                                serial::write(
+                            match apic::validate_madt_address(state, madt.local_apic_address) {
+                                Ok(()) => match memory::range_is_mmio_memory(
+                                    info,
+                                    madt.local_apic_address,
+                                    PAGE_SIZE,
+                                ) {
+                                    Ok(true) => match memory::range_overlaps_conventional_memory(
+                                        info,
+                                        madt.local_apic_address,
+                                        PAGE_SIZE,
+                                    ) {
+                                        Ok(false) => match boot_paging::uncacheable_pat_index() {
+                                        Ok(pat_index) => match prepared.map_mmio_identity(
+                                            madt.local_apic_address,
+                                            pat_index,
+                                        ) {
+                                            Ok(address) => {
+                                                serial::write(
+                                                    b"Local APIC MMIO mapped UC at: 0x",
+                                                );
+                                                serial::write_hex(address);
+                                                serial::write(b"\r\n");
+                                            }
+                                            Err(_) => serial::write(
+                                                b"Local APIC MMIO mapping rejected or unavailable\r\n",
+                                            ),
+                                        },
+                                        Err(_) => serial::write(
+                                            b"Local APIC MMIO skipped: no UC PAT entry\r\n",
+                                        ),
+                                        },
+                                        Ok(true) => serial::write(
+                                            b"Local APIC MMIO rejected: address overlaps conventional RAM\r\n",
+                                        ),
+                                        Err(_) => serial::write(
+                                            b"Local APIC MMIO skipped: invalid UEFI memory map\r\n",
+                                        ),
+                                    },
+                                    Ok(false) => serial::write(
+                                        b"Local APIC MMIO skipped: UEFI does not mark it as MMIO\r\n",
+                                    ),
+                                    Err(_) => serial::write(
+                                        b"Local APIC MMIO skipped: invalid UEFI memory map\r\n",
+                                    ),
+                                },
+                                Err(_) => serial::write(
                                     b"ACPI: MADT and IA32_APIC_BASE addresses differ\r\n",
-                                );
+                                ),
                             }
                         }
                     }

@@ -10,6 +10,7 @@ use egl_format::{
 const UEFI_CONVENTIONAL_MEMORY: u32 = 7;
 const UEFI_ACPI_RECLAIM_MEMORY: u32 = 9;
 const UEFI_ACPI_NVS_MEMORY: u32 = 10;
+const UEFI_MEMORY_MAPPED_IO: u32 = 11;
 const MIN_DESCRIPTOR_SIZE: u64 = 40;
 const MAX_DESCRIPTOR_SIZE: u64 = 4096;
 const MAX_MAP_SIZE: u64 = 64 * 1024 * 1024;
@@ -100,6 +101,92 @@ pub fn range_is_acpi_memory(info: &BootInfo, address: u64, size: u64) -> Result<
             if descriptor.kind != UEFI_ACPI_RECLAIM_MEMORY
                 && descriptor.kind != UEFI_ACPI_NVS_MEMORY
             {
+                continue;
+            }
+            let descriptor_size = descriptor
+                .pages
+                .checked_mul(FRAME_SIZE)
+                .ok_or(MapError::Overflow)?;
+            let descriptor_end = descriptor
+                .physical_start
+                .checked_add(descriptor_size)
+                .ok_or(MapError::Overflow)?;
+            if descriptor.physical_start <= cursor && descriptor_end > cursor {
+                covered_end = covered_end.max(descriptor_end.min(end));
+            }
+        }
+        if covered_end == cursor {
+            return Ok(false);
+        }
+        cursor = covered_end;
+    }
+    Ok(true)
+}
+
+/// Check whether a physical byte range overlaps memory that the allocator may
+/// use as ordinary RAM. MMIO mappings must never retag conventional frames.
+pub fn range_overlaps_conventional_memory(
+    info: &BootInfo,
+    address: u64,
+    size: u64,
+) -> Result<bool, MapError> {
+    if size == 0 {
+        return Ok(false);
+    }
+    let end = address.checked_add(size).ok_or(MapError::Overflow)?;
+    let (map_address, stride, count) = validated_map(info)?;
+    for index in 0..count {
+        let descriptor = read_descriptor(map_address, stride, index)?;
+        if descriptor.kind != UEFI_CONVENTIONAL_MEMORY {
+            continue;
+        }
+        let descriptor_size = descriptor
+            .pages
+            .checked_mul(FRAME_SIZE)
+            .ok_or(MapError::Overflow)?;
+        let descriptor_end = descriptor
+            .physical_start
+            .checked_add(descriptor_size)
+            .ok_or(MapError::Overflow)?;
+        if address < descriptor_end && descriptor.physical_start < end {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Verify that a physical range is fully covered by UEFI MMIO descriptors.
+/// ACPI supplies the device address; the memory map confirms that firmware did
+/// not describe the same range as ordinary or reserved system RAM.
+pub fn range_is_mmio_memory(info: &BootInfo, address: u64, size: u64) -> Result<bool, MapError> {
+    if address == 0 || size == 0 {
+        return Ok(false);
+    }
+    let end = address.checked_add(size).ok_or(MapError::Overflow)?;
+    let (map_address, stride, count) = validated_map(info)?;
+    for index in 0..count {
+        let descriptor = read_descriptor(map_address, stride, index)?;
+        if descriptor.kind == UEFI_MEMORY_MAPPED_IO {
+            continue;
+        }
+        let descriptor_size = descriptor
+            .pages
+            .checked_mul(FRAME_SIZE)
+            .ok_or(MapError::Overflow)?;
+        let descriptor_end = descriptor
+            .physical_start
+            .checked_add(descriptor_size)
+            .ok_or(MapError::Overflow)?;
+        if address < descriptor_end && descriptor.physical_start < end {
+            return Ok(false);
+        }
+    }
+    let mut cursor = address;
+    while cursor < end {
+        let mut covered_end = cursor;
+        for index in 0..count {
+            let descriptor = read_descriptor(map_address, stride, index)?;
+            if descriptor.kind != UEFI_MEMORY_MAPPED_IO {
                 continue;
             }
             let descriptor_size = descriptor
@@ -483,6 +570,96 @@ mod tests {
         assert_eq!(range_is_acpi_memory(&info, 0x1800, 0x100), Ok(true));
         assert_eq!(range_is_acpi_memory(&info, 0x4fff, 2), Ok(false));
         assert_eq!(range_is_acpi_memory(&info, 0, 1), Ok(false));
+    }
+
+    #[test]
+    fn detects_mmio_ranges_that_overlap_conventional_memory() {
+        let descriptors = [
+            TestDescriptor {
+                kind: UEFI_CONVENTIONAL_MEMORY,
+                _padding: 0,
+                physical_start: 0x1000,
+                virtual_start: 0,
+                pages: 4,
+                attributes: 0,
+            },
+            TestDescriptor {
+                kind: 2, // UEFI LoaderData, reserved from the physical allocator.
+                _padding: 0,
+                physical_start: 0x5000,
+                virtual_start: 0,
+                pages: 2,
+                attributes: 0,
+            },
+        ];
+        let mut info = boot_info(&descriptors[0], 0x8000);
+        info.memory_map_size = (core::mem::size_of_val(&descriptors)) as u64;
+
+        assert_eq!(
+            range_overlaps_conventional_memory(&info, 0x4ff0, 0x20),
+            Ok(true)
+        );
+        assert_eq!(
+            range_overlaps_conventional_memory(&info, 0x5000, 0x2000),
+            Ok(false)
+        );
+        assert_eq!(
+            range_overlaps_conventional_memory(&info, 0x8000, 0x1000),
+            Ok(false)
+        );
+        assert_eq!(
+            range_overlaps_conventional_memory(&info, u64::MAX - 3, 8),
+            Err(MapError::Overflow)
+        );
+    }
+
+    #[test]
+    fn recognizes_only_ranges_fully_covered_by_mmio_descriptors() {
+        let descriptors = [
+            TestDescriptor {
+                kind: 11, // UEFI MemoryMappedIO
+                _padding: 0,
+                physical_start: 0xfee0_0000,
+                virtual_start: 0,
+                pages: 1,
+                attributes: 0,
+            },
+            TestDescriptor {
+                kind: 11,
+                _padding: 0,
+                physical_start: 0xfec0_0000,
+                virtual_start: 0,
+                pages: 1,
+                attributes: 0,
+            },
+            TestDescriptor {
+                kind: 2, // A conflicting descriptor invalidates the MMIO claim.
+                _padding: 0,
+                physical_start: 0xfee0_0000,
+                virtual_start: 0,
+                pages: 1,
+                attributes: 0,
+            },
+        ];
+        let mut info = boot_info(&descriptors[0], 0x8000);
+        info.memory_map_size = core::mem::size_of_val(&descriptors) as u64;
+
+        assert_eq!(
+            range_is_mmio_memory(&info, 0xfee0_0000, FRAME_SIZE),
+            Ok(false)
+        );
+        let mut info = boot_info(&descriptors[0], 0x8000);
+        info.memory_map_size = (2 * core::mem::size_of::<TestDescriptor>()) as u64;
+        assert_eq!(
+            range_is_mmio_memory(&info, 0xfee0_0000, FRAME_SIZE),
+            Ok(true)
+        );
+        assert_eq!(
+            range_is_mmio_memory(&info, 0xfee0_0000, FRAME_SIZE + 1),
+            Ok(false)
+        );
+        assert_eq!(range_is_mmio_memory(&info, 0, FRAME_SIZE), Ok(false));
+        assert_eq!(range_is_mmio_memory(&info, 0xfee0_0000, 0), Ok(false));
     }
 
     #[test]

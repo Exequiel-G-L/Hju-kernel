@@ -19,6 +19,7 @@ const USER: u64 = 1 << 2;
 const WRITE_THROUGH: u64 = 1 << 3;
 const CACHE_DISABLE: u64 = 1 << 4;
 const HUGE_PAGE: u64 = 1 << 7;
+const PAT_LARGE_PAGE: u64 = 1 << 12;
 const GLOBAL: u64 = 1 << 8;
 const NO_EXECUTE: u64 = 1 << 63;
 const ACCESSED: u64 = 1 << 5;
@@ -70,6 +71,14 @@ impl PageFlags {
     pub const fn contains(self, flag: Self) -> bool {
         self.0 & flag.0 == flag.0
     }
+}
+
+/// Find a PAT entry whose memory type is architectural UC (type value zero).
+pub fn find_uncacheable_pat_index(pat_msr: u64) -> Option<u8> {
+    (0..8).find_map(|index| {
+        let memory_type = (pat_msr >> (index * 8)) & 0xff;
+        (memory_type == 0).then_some(index as u8)
+    })
 }
 
 impl core::ops::BitOr for PageFlags {
@@ -126,6 +135,8 @@ pub enum MapError {
     UnsupportedNx,
     RecursiveMapping,
     UserAddressOutOfRange,
+    UnsupportedCacheType,
+    AliasedPhysicalAddress,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,6 +144,8 @@ pub struct Translation {
     pub physical_address: u64,
     pub flags: PageFlags,
     pub page_size: u64,
+    /// PAT entry index selected by the leaf page-table entry.
+    pub pat_index: u8,
 }
 
 /// Supplies page-table frames and stable pointers for reading or editing them.
@@ -173,6 +186,12 @@ struct CloneContext {
     nx_enabled: bool,
 }
 
+#[derive(Clone, Copy)]
+struct MappingAlias {
+    virtual_address: u64,
+    pat_index: u8,
+}
+
 impl<M: TableMemory> Mapper<M> {
     /// # Safety
     /// `root` must be a live, zeroed 4 KiB page table owned by `memory`.
@@ -204,6 +223,54 @@ impl<M: TableMemory> Mapper<M> {
 
     pub const fn root_frame(&self) -> u64 {
         self.root
+    }
+
+    pub const fn nx_enabled(&self) -> bool {
+        self.nx_enabled
+    }
+
+    /// Select one of the eight PAT entries for a mapped 4 KiB page.
+    ///
+    /// This can split 1 GiB and 2 MiB leaves while preserving neighboring
+    /// translations. If the root is active, the caller must invalidate this
+    /// address and perform the architecture-required cache maintenance before
+    /// allowing any access through the changed mapping.
+    pub fn set_pat_index_4k(
+        &mut self,
+        virtual_address: u64,
+        pat_index: u8,
+    ) -> Result<(), MapError> {
+        if pat_index >= 8 {
+            return Err(MapError::InvalidFlags);
+        }
+        let indices = PageIndices::from_virtual(virtual_address)?;
+        self.ensure_not_recursive(indices.pml4)?;
+        if virtual_address & (PAGE_SIZE - 1) != 0 {
+            return Err(MapError::MisalignedAddress);
+        }
+        let translated = self.translate(virtual_address)?;
+        let user = translated.flags.contains(PageFlags::USER_READ_ONLY);
+        let writable = translated.flags.contains(PageFlags::KERNEL_READ_WRITE);
+        let split_mode = HugeSplitMode::PreserveTarget;
+        let pdpt = self.ensure_child(self.root, indices.pml4, 4, user, writable, split_mode)?;
+        let pd = self.ensure_child(pdpt, indices.pdpt, 3, user, writable, split_mode)?;
+        let pt = self.ensure_child(pd, indices.pd, 2, user, writable, split_mode)?;
+        let table = self.table_ptr(pt)?;
+        // SAFETY: TableMemory provides a writable page table and the index fits.
+        let slot = unsafe { ptr::addr_of_mut!((*table.as_ptr()).entries[indices.pt]) };
+        let entry = unsafe { ptr::read_volatile(slot) };
+        if entry & PRESENT == 0 {
+            return Err(MapError::NotMapped);
+        }
+        self.validate_entry_address(entry, self.address_mask())?;
+
+        let pat_bits = (if pat_index & 1 != 0 { WRITE_THROUGH } else { 0 })
+            | (if pat_index & 2 != 0 { CACHE_DISABLE } else { 0 })
+            | (if pat_index & 4 != 0 { HUGE_PAGE } else { 0 });
+        let updated = (entry & !(WRITE_THROUGH | CACHE_DISABLE | HUGE_PAGE)) | pat_bits;
+        compiler_fence(Ordering::Release);
+        unsafe { ptr::write_volatile(slot, updated) };
+        Ok(())
     }
 
     /// Clone an existing PML4 into a new frame, preserving all 512 live slots.
@@ -264,6 +331,75 @@ impl<M: TableMemory> Mapper<M> {
             recursive_slots,
             memory,
         })
+    }
+
+    /// Create or repair one kernel MMIO mapping with the caller-selected PAT
+    /// index. Existing translations must already map the same physical page.
+    /// The selected PAT entry must describe UC memory; any additional alias of
+    /// this physical frame is rejected. The result reports whether the PAT
+    /// index changed, in which case cache maintenance is required before use.
+    pub fn map_mmio_4k(
+        &mut self,
+        virtual_address: u64,
+        physical_address: u64,
+        uncacheable_pat_index: u8,
+    ) -> Result<bool, MapError> {
+        if !virtual_address.is_multiple_of(PAGE_SIZE) || !physical_address.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(MapError::MisalignedAddress);
+        }
+        if uncacheable_pat_index >= 8 {
+            return Err(MapError::InvalidFlags);
+        }
+        let alias = self.find_physical_alias(physical_address)?;
+        if alias.is_some_and(|alias| alias.virtual_address != virtual_address) {
+            return Err(MapError::AliasedPhysicalAddress);
+        }
+        let flags = if self.nx_enabled {
+            PageFlags::KERNEL_READ_WRITE_NO_EXECUTE
+        } else {
+            PageFlags::KERNEL_READ_WRITE
+        };
+        match self.translate(virtual_address) {
+            Ok(translation) if translation.physical_address == physical_address => {
+                self.protect_4k(virtual_address, flags)?;
+            }
+            Ok(_) => return Err(MapError::NonIdentityMapping),
+            Err(MapError::NotMapped) => {
+                self.map_4k(virtual_address, physical_address, flags)?;
+            }
+            Err(error) => return Err(error),
+        }
+        self.set_pat_index_4k(virtual_address, uncacheable_pat_index)?;
+        Ok(alias.is_none_or(|alias| alias.pat_index != uncacheable_pat_index))
+    }
+
+    fn find_physical_alias(
+        &mut self,
+        physical_address: u64,
+    ) -> Result<Option<MappingAlias>, MapError> {
+        if !physical_address.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::MisalignedAddress);
+        }
+        let mask = self.address_mask();
+        if physical_address & !mask != 0 {
+            return Err(MapError::PhysicalAddressOutOfRange);
+        }
+        let root = self.root;
+        let nx_enabled = self.nx_enabled;
+        let mut alias = None;
+        scan_physical_aliases(
+            &mut self.memory,
+            root,
+            root,
+            4,
+            [0; 4],
+            physical_address,
+            mask,
+            nx_enabled,
+            &mut alias,
+        )?;
+        Ok(alias)
     }
 
     /// Create a 4 KiB mapping. Existing mappings are never silently replaced.
@@ -392,6 +528,7 @@ impl<M: TableMemory> Mapper<M> {
                     physical_address: (entry & mask & !(size - 1)) | (virtual_address & (size - 1)),
                     flags: effective_leaf_flags(entry, writable, user, no_execute),
                     page_size: size,
+                    pat_index: pat_index(entry, true),
                 });
             }
             if level == 2 && entry & HUGE_PAGE != 0 {
@@ -404,6 +541,7 @@ impl<M: TableMemory> Mapper<M> {
                     physical_address: (entry & mask & !(size - 1)) | (virtual_address & (size - 1)),
                     flags: effective_leaf_flags(entry, writable, user, no_execute),
                     page_size: size,
+                    pat_index: pat_index(entry, true),
                 });
             }
             if level == 3 {
@@ -412,6 +550,7 @@ impl<M: TableMemory> Mapper<M> {
                     physical_address: (entry & mask) | indices.offset as u64,
                     flags: effective_leaf_flags(entry, writable, user, no_execute),
                     page_size: PAGE_SIZE,
+                    pat_index: pat_index(entry, false),
                 });
             }
             if entry & HUGE_PAGE != 0 {
@@ -775,6 +914,114 @@ fn validate_entry_address(entry: u64, address_mask: u64) -> Result<(), MapError>
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn scan_physical_aliases<M: TableMemory>(
+    memory: &mut M,
+    frame: u64,
+    root: u64,
+    level: u8,
+    mut indices: [usize; 4],
+    target: u64,
+    address_mask: u64,
+    nx_enabled: bool,
+    alias: &mut Option<MappingAlias>,
+) -> Result<(), MapError> {
+    let table = unsafe { memory.table_ptr(frame) }.ok_or(MapError::InvalidTableFrame)?;
+    for index in 0..ENTRY_COUNT {
+        // SAFETY: table_ptr provides a live page table and index is in range.
+        let slot = unsafe { ptr::addr_of!((*table.as_ptr()).entries[index]) };
+        let entry = unsafe { ptr::read_volatile(slot) };
+        if entry & PRESENT == 0 {
+            continue;
+        }
+        if entry & NO_EXECUTE != 0 && !nx_enabled {
+            return Err(MapError::UnsupportedNx);
+        }
+        indices[(4 - level) as usize] = index;
+
+        if level == 4 && entry & HUGE_PAGE != 0 {
+            return Err(MapError::HugePageConflict);
+        }
+        if (level == 3 || level == 2) && entry & HUGE_PAGE != 0 {
+            let page_size = if level == 3 { 1u64 << 30 } else { 1u64 << 21 };
+            validate_entry_address(entry & !PAGE_SIZE, address_mask)?;
+            if entry & address_mask & (page_size - 1) & !PAGE_SIZE != 0 {
+                return Err(MapError::MalformedTableEntry);
+            }
+            let physical_base = entry & address_mask & !(page_size - 1);
+            if target >= physical_base && target - physical_base < page_size {
+                let virtual_base = virtual_base(indices, page_size);
+                record_mapping_alias(
+                    alias,
+                    MappingAlias {
+                        virtual_address: virtual_base + (target - physical_base),
+                        pat_index: pat_index(entry, true),
+                    },
+                )?;
+            }
+            continue;
+        }
+        if level == 1 {
+            validate_entry_address(entry, address_mask)?;
+            if entry & address_mask == target {
+                record_mapping_alias(
+                    alias,
+                    MappingAlias {
+                        virtual_address: virtual_base(indices, PAGE_SIZE),
+                        pat_index: pat_index(entry, false),
+                    },
+                )?;
+            }
+            continue;
+        }
+        if entry & HUGE_PAGE != 0 {
+            return Err(MapError::HugePageConflict);
+        }
+        validate_entry_address(entry, address_mask)?;
+        let child = entry & address_mask;
+        if level == 4 && child == root {
+            continue;
+        }
+        scan_physical_aliases(
+            memory,
+            child,
+            root,
+            level - 1,
+            indices,
+            target,
+            address_mask,
+            nx_enabled,
+            alias,
+        )?;
+    }
+    Ok(())
+}
+
+fn record_mapping_alias(
+    alias: &mut Option<MappingAlias>,
+    found: MappingAlias,
+) -> Result<(), MapError> {
+    if alias.is_some() {
+        return Err(MapError::AliasedPhysicalAddress);
+    }
+    *alias = Some(found);
+    Ok(())
+}
+
+fn virtual_base(indices: [usize; 4], page_size: u64) -> u64 {
+    let raw = (indices[0] as u64) << 39
+        | (indices[1] as u64) << 30
+        | (indices[2] as u64) << 21
+        | (indices[3] as u64) << 12;
+    let page_mask = !(page_size - 1);
+    let base = raw & page_mask;
+    if base & (1 << 47) != 0 {
+        base | 0xffff_0000_0000_0000
+    } else {
+        base
+    }
+}
+
 fn find_recursive_slots<M: TableMemory>(
     memory: &mut M,
     root: u64,
@@ -801,6 +1048,17 @@ fn find_recursive_slots<M: TableMemory>(
         }
     }
     Ok(slots)
+}
+
+fn pat_index(entry: u64, large_page: bool) -> u8 {
+    let pat_bit = if large_page {
+        PAT_LARGE_PAGE
+    } else {
+        HUGE_PAGE
+    };
+    (entry & WRITE_THROUGH != 0) as u8
+        | (((entry & CACHE_DISABLE != 0) as u8) << 1)
+        | (((entry & pat_bit != 0) as u8) << 2)
 }
 
 fn effective_leaf_flags(entry: u64, writable: bool, user: bool, no_execute: bool) -> PageFlags {
@@ -969,6 +1227,146 @@ mod tests {
             mapper.map_2m(virtual_address, 0x4000_0000, flags),
             Err(MapError::AlreadyMapped)
         );
+    }
+
+    #[test]
+    fn map_mmio_uses_uncacheable_pat_and_repairs_only_the_target_page() {
+        let mut mapper = mapper(true);
+        let base = 0x2000_0000;
+        let target = base + 7 * PAGE_SIZE;
+        mapper
+            .map_2m(base, base, PageFlags::KERNEL_READ_ONLY)
+            .unwrap();
+        mapper.map_mmio_4k(target, target, 3).unwrap();
+
+        let mapped = mapper.translate(target).unwrap();
+        assert_eq!(mapped.physical_address, target);
+        assert_eq!(mapped.page_size, PAGE_SIZE);
+        assert_eq!(mapped.pat_index, 3);
+        assert!(mapped.flags.contains(PageFlags::KERNEL_READ_WRITE));
+        assert!(mapped.flags.contains(PageFlags::NO_EXECUTE));
+
+        let neighbor = mapper.translate(base + 8 * PAGE_SIZE).unwrap();
+        assert_eq!(neighbor.physical_address, base + 8 * PAGE_SIZE);
+        assert_eq!(neighbor.pat_index, 0);
+        assert!(!neighbor.flags.contains(PageFlags::KERNEL_READ_WRITE));
+
+        let unmapped = 0xfee0_0000;
+        mapper.map_mmio_4k(unmapped, unmapped, 3).unwrap();
+        let mapped = mapper.translate(unmapped).unwrap();
+        assert_eq!(mapped.physical_address, unmapped);
+        assert_eq!(mapped.pat_index, 3);
+    }
+
+    #[test]
+    fn map_mmio_rejects_aliases_bad_alignment_and_invalid_pat_indices() {
+        let mut target_mapper = mapper(true);
+        let virtual_address = 0xfee0_0000;
+        target_mapper
+            .map_4k(
+                virtual_address,
+                virtual_address - PAGE_SIZE,
+                PageFlags::KERNEL_READ_WRITE,
+            )
+            .unwrap();
+        assert_eq!(
+            target_mapper.map_mmio_4k(virtual_address, virtual_address, 3),
+            Err(MapError::NonIdentityMapping)
+        );
+        assert_eq!(
+            target_mapper.map_mmio_4k(virtual_address + 1, virtual_address + 1, 3),
+            Err(MapError::MisalignedAddress)
+        );
+        assert_eq!(
+            target_mapper.map_mmio_4k(virtual_address, virtual_address, 8),
+            Err(MapError::InvalidFlags)
+        );
+
+        let physical_address = 0xfee0_0000;
+        let alias = 0xffff_8000_0000_0000;
+        let mut aliased_mapper = mapper(true);
+        aliased_mapper
+            .map_4k(alias, physical_address, PageFlags::KERNEL_READ_WRITE)
+            .unwrap();
+        assert_eq!(
+            aliased_mapper.map_mmio_4k(physical_address, physical_address, 3),
+            Err(MapError::AliasedPhysicalAddress)
+        );
+    }
+
+    #[test]
+    fn map_mmio_finds_and_splits_a_one_gib_alias() {
+        let mut mapper = mapper(true);
+        let base = 0x4000_0000;
+        let target = base + 7 * PAGE_SIZE;
+        let pml4_index = PageIndices::from_virtual(base).unwrap().pml4;
+        let pdpt_index = PageIndices::from_virtual(base).unwrap().pdpt;
+        mapper.memory.tables[1].entries[pml4_index] = 0x2000 | PRESENT | WRITABLE;
+        mapper.memory.tables[2].entries[pdpt_index] =
+            base | PRESENT | WRITABLE | HUGE_PAGE | PAT_LARGE_PAGE;
+        mapper.memory.next = 2;
+
+        let before = mapper.translate(target).unwrap();
+        assert_eq!(before.physical_address, target);
+        assert_eq!(before.page_size, 1 << 30);
+        assert_eq!(before.pat_index, 4);
+
+        assert_eq!(mapper.map_mmio_4k(target, target, 3), Ok(true));
+        let mapped = mapper.translate(target).unwrap();
+        assert_eq!(mapped.physical_address, target);
+        assert_eq!(mapped.page_size, PAGE_SIZE);
+        assert_eq!(mapped.pat_index, 3);
+
+        let neighbor = mapper.translate(base + 8 * PAGE_SIZE).unwrap();
+        assert_eq!(neighbor.physical_address, base + 8 * PAGE_SIZE);
+        assert_eq!(neighbor.page_size, PAGE_SIZE);
+        assert_eq!(neighbor.pat_index, 4);
+    }
+
+    #[test]
+    fn set_pat_index_splits_huge_page_and_preserves_neighbor_mappings() {
+        let mut mapper = mapper(true);
+        let base = 0xffff_9000_0020_0000;
+        let physical = 0x2000_0000;
+        let target = base + 7 * PAGE_SIZE;
+        mapper
+            .map_2m(base, physical, PageFlags::KERNEL_READ_WRITE)
+            .unwrap();
+
+        mapper.set_pat_index_4k(target, 3).unwrap();
+        let mapped = mapper.translate(target).unwrap();
+        assert_eq!(mapped.physical_address, physical + 7 * PAGE_SIZE);
+        assert_eq!(mapped.page_size, PAGE_SIZE);
+        assert_eq!(mapped.pat_index, 3);
+        assert!(mapped.flags.contains(PageFlags::WRITE_THROUGH));
+        assert!(mapped.flags.contains(PageFlags::CACHE_DISABLE));
+
+        let neighbor = mapper.translate(base + 8 * PAGE_SIZE).unwrap();
+        assert_eq!(neighbor.physical_address, physical + 8 * PAGE_SIZE);
+        assert_eq!(neighbor.page_size, PAGE_SIZE);
+        assert_eq!(neighbor.pat_index, 0);
+        assert!(!neighbor.flags.contains(PageFlags::WRITE_THROUGH));
+        assert!(!neighbor.flags.contains(PageFlags::CACHE_DISABLE));
+
+        assert_eq!(
+            mapper.set_pat_index_4k(target + 1, 3),
+            Err(MapError::MisalignedAddress)
+        );
+        assert_eq!(
+            mapper.set_pat_index_4k(target, 8),
+            Err(MapError::InvalidFlags)
+        );
+        assert_eq!(
+            mapper.set_pat_index_4k(base + 4 * HUGE_2M_PAGE_SIZE, 3),
+            Err(MapError::NotMapped)
+        );
+    }
+
+    #[test]
+    fn finds_an_uncacheable_pat_entry_without_assuming_its_index() {
+        const DEFAULT_PAT: u64 = 0x0007_0406_0007_0406;
+        assert_eq!(find_uncacheable_pat_index(DEFAULT_PAT), Some(3));
+        assert_eq!(find_uncacheable_pat_index(u64::MAX), None);
     }
 
     #[test]

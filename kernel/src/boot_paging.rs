@@ -21,6 +21,34 @@ pub struct PreparedRoot {
 }
 
 impl PreparedRoot {
+    /// Ensure an identity mapping exists for one MMIO page and use the
+    /// supplied UC PAT entry with supervisor read/write, non-executable access.
+    /// This must run before `activate`; the caller must provide a PAT entry
+    /// whose memory type is UC. Any additional alias of the physical page is
+    /// rejected by the page-table mapper.
+    pub fn map_mmio_identity(
+        &mut self,
+        physical_address: u64,
+        uncacheable_pat_index: u8,
+    ) -> Result<u64, MapError> {
+        if !physical_address.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::MisalignedAddress);
+        }
+        if uncacheable_pat_index >= 8 {
+            return Err(MapError::InvalidFlags);
+        }
+        let cache_type_changed =
+            self.mapper
+                .map_mmio_4k(physical_address, physical_address, uncacheable_pat_index)?;
+        if cache_type_changed {
+            // SAFETY: this boot path runs on the BSP before AP startup and
+            // before the new page tables are activated. Flush lines that may
+            // have been cached through the firmware's previous memory type.
+            unsafe { asm!("wbinvd", options(nostack)) };
+        }
+        Ok(physical_address)
+    }
+
     /// Verify that every page in a byte range is mapped to the same physical
     /// address. This is used before reading firmware tables through identity
     /// pointers.
@@ -259,6 +287,29 @@ pub fn physical_address_bits() -> Result<u8, MapError> {
         return Err(MapError::InvalidPhysicalWidth);
     }
     Ok(physical_bits)
+}
+
+/// Return a PAT index that selects uncached memory on this CPU.
+pub fn uncacheable_pat_index() -> Result<u8, MapError> {
+    const CPUID_PAT: u32 = 1 << 16;
+    const IA32_PAT_MSR: u32 = 0x277;
+    if __cpuid(1).edx & CPUID_PAT == 0 {
+        return Err(MapError::UnsupportedCacheType);
+    }
+    let low: u32;
+    let high: u32;
+    // SAFETY: CPUID advertises PAT and IA32_PAT is read without modifying it.
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") IA32_PAT_MSR,
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack)
+        );
+    }
+    let pat = (u64::from(high) << 32) | u64::from(low);
+    egl_kernel::paging::find_uncacheable_pat_index(pat).ok_or(MapError::UnsupportedCacheType)
 }
 
 pub fn table_pool_address() -> u64 {
