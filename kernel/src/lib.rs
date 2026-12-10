@@ -6,6 +6,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod acpi;
+pub mod apic;
 pub mod frame_allocator;
 pub mod heap;
 pub mod memory;

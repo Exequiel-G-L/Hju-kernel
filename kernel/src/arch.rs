@@ -4,6 +4,7 @@ use core::{
     mem::size_of,
     sync::atomic::{AtomicBool, Ordering},
 };
+use egl_kernel::apic::{self, ApicCapabilities, ApicError, ApicState};
 
 global_asm!(
     ".macro HJU_OUT",
@@ -403,6 +404,35 @@ pub fn init() {
 
 pub fn nx_enabled() -> bool {
     NX_ENABLED.load(Ordering::Acquire)
+}
+
+/// Read and validate this processor's Local APIC mode without changing it.
+pub fn local_apic_state() -> Result<ApicState, ApicError> {
+    let leaf1 = __cpuid(1);
+    let capabilities = ApicCapabilities::from_cpuid_leaf1(leaf1.ecx, leaf1.edx);
+    if !capabilities.local_apic {
+        return Err(ApicError::LocalApicUnsupported);
+    }
+    let physical_bits = crate::boot_paging::physical_address_bits()
+        .map_err(|_| ApicError::InvalidPhysicalAddressWidth)?;
+    let low: u32;
+    let high: u32;
+    // SAFETY: CPUID advertises the Local APIC; this boot-time probe only reads
+    // its architectural IA32_APIC_BASE state register.
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") apic::IA32_APIC_BASE_MSR,
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack)
+        );
+    }
+    apic::decode_apic_state(
+        capabilities,
+        (u64::from(high) << 32) | u64::from(low),
+        physical_bits,
+    )
 }
 
 pub fn table_addresses() -> [u64; 14] {

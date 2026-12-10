@@ -5,7 +5,7 @@ use egl_format::{
     BOOT_INFO_HAS_ACPI_RSDP, BOOT_INFO_HAS_MEMORY_MAP, BOOT_INFO_SIZE, BOOT_INFO_VERSION, BootInfo,
 };
 use egl_kernel::{
-    acpi, heap, memory,
+    acpi, apic, heap, memory,
     paging::{MapError, PageFlags},
 };
 
@@ -196,6 +196,31 @@ fn activate_kernel_root(
                 serial::write(b"\r\nACPI I/O APICs: ");
                 serial::write_u64(madt.io_apics as u64);
                 serial::write(b"\r\n");
+                match arch::local_apic_state() {
+                    Ok(state) => {
+                        serial::write(b"CPU Local APIC mode: ");
+                        serial::write(state.mode.name().as_bytes());
+                        serial::write(b"\r\nCPU is BSP: ");
+                        serial::write(if state.bootstrap_processor {
+                            b"yes"
+                        } else {
+                            b"no"
+                        });
+                        serial::write(b"\r\n");
+                        if state.mode == apic::ApicMode::XApic {
+                            serial::write(b"CPU Local APIC physical base: 0x");
+                            serial::write_hex(state.physical_base);
+                            serial::write(b"\r\n");
+                            if apic::validate_madt_address(state, madt.local_apic_address).is_err()
+                            {
+                                serial::write(
+                                    b"ACPI: MADT and IA32_APIC_BASE addresses differ\r\n",
+                                );
+                            }
+                        }
+                    }
+                    Err(_) => serial::write(b"CPU Local APIC state unavailable or invalid\r\n"),
+                }
             }
             Ok(None) => serial::write(b"ACPI: no valid MADT found\r\n"),
             Err(_) => serial::write(b"ACPI: table validation failed; skipping APIC setup\r\n"),
