@@ -909,6 +909,37 @@ mod tests {
     }
 
     #[test]
+    fn bounds_x2apic_processor_inventory_at_capacity() {
+        let mut processors = Vec::new();
+        for index in 0..super::MAX_MADT_PROCESSORS {
+            processors.push((index as u32, index as u32, (index % 4) as u32));
+        }
+        let summary = find_madt_with_x2apic_processors(&processors)
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.processor_count, super::MAX_MADT_PROCESSORS);
+        assert_eq!(
+            summary.processor_entries().len(),
+            super::MAX_MADT_PROCESSORS
+        );
+        assert_eq!(summary.enabled_processors, super::MAX_MADT_PROCESSORS / 2);
+        assert_eq!(
+            summary.online_capable_processors,
+            super::MAX_MADT_PROCESSORS / 2
+        );
+
+        processors.push((
+            super::MAX_MADT_PROCESSORS as u32,
+            super::MAX_MADT_PROCESSORS as u32,
+            1,
+        ));
+        assert_eq!(
+            find_madt_with_x2apic_processors(&processors),
+            Err(AcpiError::TooManyProcessors)
+        );
+    }
+
+    #[test]
     fn rejects_duplicate_or_unaligned_io_apic_descriptors() {
         assert_eq!(
             find_madt_with_io_apics(&[(1, 0xfec0_0000, 0), (1, 0xfec0_1000, 24)]),
@@ -952,6 +983,36 @@ mod tests {
             processor[..4].copy_from_slice(&[0, 8, uid, apic_id]);
             processor[4..8].copy_from_slice(&1u32.to_le_bytes());
             body.extend_from_slice(&processor);
+        }
+        let madt = sdt(*b"APIC", &body);
+        let mut reader = FakeReader {
+            tables: vec![
+                (rsdp_address, rsdp.to_vec()),
+                (xsdt_address, xsdt),
+                (madt_address, madt),
+            ],
+        };
+        let root = read_rsdp(&mut reader, rsdp_address).unwrap();
+        find_madt(&mut reader, root)
+    }
+
+    fn find_madt_with_x2apic_processors(
+        processors: &[(u32, u32, u32)],
+    ) -> Result<Option<super::MadtSummary>, AcpiError> {
+        let rsdp_address = 0x1000u64;
+        let xsdt_address = 0x2000u64;
+        let madt_address = 0x3000u64;
+        let rsdp = rsdp_v2(0, xsdt_address);
+        let xsdt = sdt(*b"XSDT", &madt_address.to_le_bytes());
+        let mut body = Vec::from([0u8; 8]);
+        body[..4].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        for &(apic_id, processor_uid, flags) in processors {
+            let mut entry = [0u8; 16];
+            entry[..2].copy_from_slice(&[9, 16]);
+            entry[4..8].copy_from_slice(&apic_id.to_le_bytes());
+            entry[8..12].copy_from_slice(&flags.to_le_bytes());
+            entry[12..16].copy_from_slice(&processor_uid.to_le_bytes());
+            body.extend_from_slice(&entry);
         }
         let madt = sdt(*b"APIC", &body);
         let mut reader = FakeReader {
