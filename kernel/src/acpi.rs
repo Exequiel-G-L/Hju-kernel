@@ -38,6 +38,8 @@ pub enum AcpiError {
     WrongRootSignature,
     TooManyProcessors,
     DuplicateProcessor,
+    TooManyIoApics,
+    DuplicateIoApic,
 }
 
 /// Parse an RSDP from a bounded byte slice, validating both legacy and
@@ -415,6 +417,7 @@ impl<'a> Iterator for MadtEntries<'a> {
 }
 
 pub const MAX_MADT_PROCESSORS: usize = 256;
+pub const MAX_MADT_IO_APICS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MadtProcessor {
@@ -435,6 +438,21 @@ impl MadtProcessor {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MadtIoApic {
+    pub id: u8,
+    pub address: u32,
+    pub global_interrupt_base: u32,
+}
+
+impl MadtIoApic {
+    const EMPTY: Self = Self {
+        id: 0,
+        address: 0,
+        global_interrupt_base: 0,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MadtSummary {
     pub local_apic_address: u64,
     pub flags: u32,
@@ -442,12 +460,18 @@ pub struct MadtSummary {
     pub processor_count: usize,
     pub enabled_processors: usize,
     pub online_capable_processors: usize,
+    pub io_apic_entries: [MadtIoApic; MAX_MADT_IO_APICS],
     pub io_apics: usize,
+    pub io_sapics: usize,
 }
 
 impl MadtSummary {
     pub fn processor_entries(&self) -> &[MadtProcessor] {
         &self.processors[..self.processor_count.min(MAX_MADT_PROCESSORS)]
+    }
+
+    pub fn io_apic_entries(&self) -> &[MadtIoApic] {
+        &self.io_apic_entries[..self.io_apics.min(MAX_MADT_IO_APICS)]
     }
 }
 
@@ -492,7 +516,9 @@ pub fn find_madt<R: TableReader>(
             processor_count: 0,
             enabled_processors: 0,
             online_capable_processors: 0,
+            io_apic_entries: [MadtIoApic::EMPTY; MAX_MADT_IO_APICS],
             io_apics: 0,
+            io_sapics: 0,
         };
         for entry in madt.entries() {
             match entry? {
@@ -522,9 +548,19 @@ pub fn find_madt<R: TableReader>(
                         x2apic: true,
                     },
                 )?,
-                MadtEntry::IoApic { .. } | MadtEntry::IoSapic { .. } => {
-                    summary.io_apics += 1;
-                }
+                MadtEntry::IoApic {
+                    apic_id,
+                    address,
+                    global_interrupt_base,
+                } => record_io_apic(
+                    &mut summary,
+                    MadtIoApic {
+                        id: apic_id,
+                        address,
+                        global_interrupt_base,
+                    },
+                )?,
+                MadtEntry::IoSapic { .. } => summary.io_sapics += 1,
                 MadtEntry::LocalApicAddressOverride { address } => {
                     if address == 0 || !address.is_multiple_of(4096) {
                         return Err(AcpiError::InvalidAddress);
@@ -555,6 +591,25 @@ fn record_processor(summary: &mut MadtSummary, processor: MadtProcessor) -> Resu
     summary.processor_count += 1;
     summary.enabled_processors += usize::from(processor.flags & 1 != 0);
     summary.online_capable_processors += usize::from(processor.flags & 2 != 0);
+    Ok(())
+}
+
+fn record_io_apic(summary: &mut MadtSummary, io_apic: MadtIoApic) -> Result<(), AcpiError> {
+    if summary.io_apics == MAX_MADT_IO_APICS {
+        return Err(AcpiError::TooManyIoApics);
+    }
+    if io_apic.address == 0 || !io_apic.address.is_multiple_of(4096) {
+        return Err(AcpiError::InvalidAddress);
+    }
+    if summary
+        .io_apic_entries()
+        .iter()
+        .any(|existing| existing.id == io_apic.id || existing.address == io_apic.address)
+    {
+        return Err(AcpiError::DuplicateIoApic);
+    }
+    summary.io_apic_entries[summary.io_apics] = io_apic;
+    summary.io_apics += 1;
     Ok(())
 }
 
@@ -790,6 +845,12 @@ mod tests {
         io_apic[4..8].copy_from_slice(&0xfec0_0000u32.to_le_bytes());
         io_apic[8..12].copy_from_slice(&24u32.to_le_bytes());
         body.extend_from_slice(&io_apic);
+        let mut io_sapic = [0u8; 16];
+        io_sapic[..2].copy_from_slice(&[6, 16]);
+        io_sapic[2] = 4;
+        io_sapic[4..8].copy_from_slice(&48u32.to_le_bytes());
+        io_sapic[8..16].copy_from_slice(&0xfec0_1000u64.to_le_bytes());
+        body.extend_from_slice(&io_sapic);
         let madt = sdt(*b"APIC", &body);
 
         let mut reader = FakeReader {
@@ -824,6 +885,15 @@ mod tests {
             ]
         );
         assert_eq!(summary.io_apics, 1);
+        assert_eq!(summary.io_sapics, 1);
+        assert_eq!(
+            summary.io_apic_entries(),
+            [super::MadtIoApic {
+                id: 3,
+                address: 0xfec0_0000,
+                global_interrupt_base: 24,
+            }]
+        );
     }
 
     #[test]
@@ -835,6 +905,35 @@ mod tests {
         assert_eq!(
             find_madt_with_local_apics([(1, 7), (1, 8)]),
             Err(AcpiError::DuplicateProcessor)
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_or_unaligned_io_apic_descriptors() {
+        assert_eq!(
+            find_madt_with_io_apics(&[(1, 0xfec0_0000, 0), (1, 0xfec0_1000, 24)]),
+            Err(AcpiError::DuplicateIoApic)
+        );
+        assert_eq!(
+            find_madt_with_io_apics(&[(1, 0xfec0_0000, 0), (2, 0xfec0_0000, 24)]),
+            Err(AcpiError::DuplicateIoApic)
+        );
+        assert_eq!(
+            find_madt_with_io_apics(&[(1, 0xfec0_0001, 0)]),
+            Err(AcpiError::InvalidAddress)
+        );
+
+        let mut too_many = Vec::new();
+        for index in 0..=super::MAX_MADT_IO_APICS {
+            too_many.push((
+                index as u8,
+                0xfec0_0000 + index as u32 * 4096,
+                index as u32 * 24,
+            ));
+        }
+        assert_eq!(
+            find_madt_with_io_apics(&too_many),
+            Err(AcpiError::TooManyIoApics)
         );
     }
 
@@ -853,6 +952,36 @@ mod tests {
             processor[..4].copy_from_slice(&[0, 8, uid, apic_id]);
             processor[4..8].copy_from_slice(&1u32.to_le_bytes());
             body.extend_from_slice(&processor);
+        }
+        let madt = sdt(*b"APIC", &body);
+        let mut reader = FakeReader {
+            tables: vec![
+                (rsdp_address, rsdp.to_vec()),
+                (xsdt_address, xsdt),
+                (madt_address, madt),
+            ],
+        };
+        let root = read_rsdp(&mut reader, rsdp_address).unwrap();
+        find_madt(&mut reader, root)
+    }
+
+    fn find_madt_with_io_apics(
+        io_apics: &[(u8, u32, u32)],
+    ) -> Result<Option<super::MadtSummary>, AcpiError> {
+        let rsdp_address = 0x1000u64;
+        let xsdt_address = 0x2000u64;
+        let madt_address = 0x3000u64;
+        let rsdp = rsdp_v2(0, xsdt_address);
+        let xsdt = sdt(*b"XSDT", &madt_address.to_le_bytes());
+        let mut body = Vec::from([0u8; 8]);
+        body[..4].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        for &(id, address, global_interrupt_base) in io_apics {
+            let mut io_apic = [0u8; 12];
+            io_apic[..2].copy_from_slice(&[1, 12]);
+            io_apic[2] = id;
+            io_apic[4..8].copy_from_slice(&address.to_le_bytes());
+            io_apic[8..12].copy_from_slice(&global_interrupt_base.to_le_bytes());
+            body.extend_from_slice(&io_apic);
         }
         let madt = sdt(*b"APIC", &body);
         let mut reader = FakeReader {
