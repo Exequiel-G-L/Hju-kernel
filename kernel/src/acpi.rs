@@ -1,0 +1,750 @@
+//! Bounded ACPI root-pointer and System Description Table parsing.
+
+const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
+const RSDP_V1_SIZE: usize = 20;
+const RSDP_V2_MIN_SIZE: usize = 36;
+const MAX_RSDP_SIZE: usize = 4096;
+const SDT_HEADER_SIZE: usize = 36;
+const MAX_SDT_SIZE: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RootTableKind {
+    Rsdt,
+    Xsdt,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RootTablePointer {
+    pub revision: u8,
+    pub kind: RootTableKind,
+    pub address: u64,
+}
+
+pub trait TableReader {
+    /// Read a table extent whose address and bounds have been validated by the
+    /// backing memory provider.
+    fn read(&mut self, address: u64, size: usize) -> Result<&[u8], AcpiError>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcpiError {
+    Truncated,
+    BadSignature,
+    BadChecksum,
+    UnsupportedRevision,
+    InvalidLength,
+    InvalidAddress,
+    MissingRootTable,
+    WrongRootSignature,
+}
+
+/// Parse an RSDP from a bounded byte slice, validating both legacy and
+/// extended checksums before returning a root table address.
+pub fn parse_rsdp(bytes: &[u8]) -> Result<RootTablePointer, AcpiError> {
+    let length = rsdp_length(bytes)?;
+    if bytes.len() < length {
+        return Err(AcpiError::Truncated);
+    }
+    let revision = bytes[15];
+    if length > RSDP_V1_SIZE && !checksum_valid(&bytes[..length]) {
+        return Err(AcpiError::BadChecksum);
+    }
+    let rsdt_address =
+        u32::from_le_bytes(bytes[16..20].try_into().map_err(|_| AcpiError::Truncated)?) as u64;
+    if revision == 0 {
+        return root_pointer(revision, RootTableKind::Rsdt, rsdt_address);
+    }
+    let xsdt_address =
+        u64::from_le_bytes(bytes[24..32].try_into().map_err(|_| AcpiError::Truncated)?);
+    if xsdt_address != 0 {
+        root_pointer(revision, RootTableKind::Xsdt, xsdt_address)
+    } else {
+        root_pointer(revision, RootTableKind::Rsdt, rsdt_address)
+    }
+}
+
+/// Return the bounded RSDP extent after checking the signature and legacy
+/// checksum. `parse_rsdp` validates the extended checksum over that extent.
+pub fn rsdp_length(prefix: &[u8]) -> Result<usize, AcpiError> {
+    if prefix.len() < RSDP_V1_SIZE {
+        return Err(AcpiError::Truncated);
+    }
+    if prefix[..8] != *RSDP_SIGNATURE {
+        return Err(AcpiError::BadSignature);
+    }
+    if !checksum_valid(&prefix[..RSDP_V1_SIZE]) {
+        return Err(AcpiError::BadChecksum);
+    }
+    match prefix[15] {
+        0 => Ok(RSDP_V1_SIZE),
+        1 => Err(AcpiError::UnsupportedRevision),
+        _ => {
+            if prefix.len() < RSDP_V2_MIN_SIZE {
+                return Err(AcpiError::Truncated);
+            }
+            let length = u32::from_le_bytes(
+                prefix[20..24]
+                    .try_into()
+                    .map_err(|_| AcpiError::Truncated)?,
+            ) as usize;
+            if !(RSDP_V2_MIN_SIZE..=MAX_RSDP_SIZE).contains(&length) {
+                return Err(AcpiError::InvalidLength);
+            }
+            Ok(length)
+        }
+    }
+}
+
+pub fn read_rsdp<R: TableReader>(
+    reader: &mut R,
+    address: u64,
+) -> Result<RootTablePointer, AcpiError> {
+    if address == 0 || !address.is_multiple_of(16) {
+        return Err(AcpiError::InvalidAddress);
+    }
+    let revision = reader
+        .read(address, RSDP_V1_SIZE)?
+        .get(15)
+        .copied()
+        .ok_or(AcpiError::Truncated)?;
+    let prefix_size = if revision >= 2 {
+        RSDP_V2_MIN_SIZE
+    } else {
+        RSDP_V1_SIZE
+    };
+    let length = {
+        let prefix = reader.read(address, prefix_size)?;
+        rsdp_length(prefix)?
+    };
+    parse_rsdp(reader.read(address, length)?)
+}
+
+fn root_pointer(
+    revision: u8,
+    kind: RootTableKind,
+    address: u64,
+) -> Result<RootTablePointer, AcpiError> {
+    if address == 0 {
+        return Err(AcpiError::MissingRootTable);
+    }
+    Ok(RootTablePointer {
+        revision,
+        kind,
+        address,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Sdt<'a> {
+    pub signature: [u8; 4],
+    pub revision: u8,
+    pub body: &'a [u8],
+}
+
+impl<'a> Sdt<'a> {
+    /// Validate a bounded ACPI SDT, including its declared length and checksum.
+    pub fn parse(bytes: &'a [u8], expected_signature: Option<[u8; 4]>) -> Result<Self, AcpiError> {
+        if bytes.len() < SDT_HEADER_SIZE {
+            return Err(AcpiError::Truncated);
+        }
+        let signature = bytes[..4].try_into().map_err(|_| AcpiError::Truncated)?;
+        if expected_signature.is_some_and(|expected| expected != signature) {
+            return Err(AcpiError::BadSignature);
+        }
+        let length =
+            u32::from_le_bytes(bytes[4..8].try_into().map_err(|_| AcpiError::Truncated)?) as usize;
+        if !(SDT_HEADER_SIZE..=MAX_SDT_SIZE).contains(&length) {
+            return Err(AcpiError::InvalidLength);
+        }
+        if bytes.len() < length {
+            return Err(AcpiError::Truncated);
+        }
+        let table = &bytes[..length];
+        if !checksum_valid(table) {
+            return Err(AcpiError::BadChecksum);
+        }
+        Ok(Self {
+            signature,
+            revision: table[8],
+            body: &table[SDT_HEADER_SIZE..],
+        })
+    }
+
+    /// Iterate the 32-bit addresses of an RSDT or 64-bit addresses of an XSDT.
+    pub fn root_entries(&self, kind: RootTableKind) -> Result<RootEntries<'a>, AcpiError> {
+        let (signature, width) = match kind {
+            RootTableKind::Rsdt => (*b"RSDT", 4),
+            RootTableKind::Xsdt => (*b"XSDT", 8),
+        };
+        if self.signature != signature {
+            return Err(AcpiError::WrongRootSignature);
+        }
+        if !self.body.len().is_multiple_of(width) {
+            return Err(AcpiError::InvalidLength);
+        }
+        Ok(RootEntries {
+            bytes: self.body,
+            width,
+        })
+    }
+}
+
+pub struct RootEntries<'a> {
+    bytes: &'a [u8],
+    width: usize,
+}
+
+impl Iterator for RootEntries<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.bytes.is_empty() {
+            return None;
+        }
+        let (entry, remainder) = self.bytes.split_at(self.width);
+        self.bytes = remainder;
+        Some(if self.width == 4 {
+            u32::from_le_bytes(entry.try_into().ok()?) as u64
+        } else {
+            u64::from_le_bytes(entry.try_into().ok()?)
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let count = self.bytes.len() / self.width;
+        (count, Some(count))
+    }
+}
+
+impl ExactSizeIterator for RootEntries<'_> {}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Madt<'a> {
+    pub local_apic_address: u64,
+    pub flags: u32,
+    entries: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MadtEntry<'a> {
+    LocalApic {
+        processor_id: u8,
+        apic_id: u8,
+        flags: u32,
+    },
+    IoApic {
+        apic_id: u8,
+        address: u32,
+        global_interrupt_base: u32,
+    },
+    InterruptSourceOverride {
+        bus: u8,
+        source: u8,
+        global_interrupt: u32,
+        flags: u16,
+    },
+    NmiSource {
+        flags: u16,
+        global_interrupt: u32,
+    },
+    LocalApicNmi {
+        processor_id: u8,
+        flags: u16,
+        lint: u8,
+    },
+    LocalApicAddressOverride {
+        address: u64,
+    },
+    IoSapic {
+        apic_id: u8,
+        global_interrupt_base: u32,
+        address: u64,
+    },
+    PlatformInterruptSource {
+        flags: u16,
+        interrupt_type: u8,
+        processor_id: u8,
+        processor_eid: u8,
+        io_sapic_vector: u8,
+        global_interrupt: u32,
+        source_flags: u16,
+    },
+    X2Apic {
+        apic_id: u32,
+        flags: u32,
+        processor_uid: u32,
+    },
+    X2ApicNmi {
+        flags: u16,
+        processor_uid: u32,
+        lint: u8,
+    },
+    Unknown {
+        kind: u8,
+        data: &'a [u8],
+    },
+}
+
+impl<'a> Madt<'a> {
+    pub fn parse(table: &Sdt<'a>) -> Result<Self, AcpiError> {
+        if table.signature != *b"APIC" {
+            return Err(AcpiError::BadSignature);
+        }
+        if table.body.len() < 8 {
+            return Err(AcpiError::Truncated);
+        }
+        let local_apic_address = u32::from_le_bytes(
+            table.body[..4]
+                .try_into()
+                .map_err(|_| AcpiError::Truncated)?,
+        ) as u64;
+        let flags = u32::from_le_bytes(
+            table.body[4..8]
+                .try_into()
+                .map_err(|_| AcpiError::Truncated)?,
+        );
+        Ok(Self {
+            local_apic_address,
+            flags,
+            entries: &table.body[8..],
+        })
+    }
+
+    pub fn entries(&self) -> MadtEntries<'a> {
+        MadtEntries {
+            remaining: self.entries,
+        }
+    }
+}
+
+pub struct MadtEntries<'a> {
+    remaining: &'a [u8],
+}
+
+impl<'a> Iterator for MadtEntries<'a> {
+    type Item = Result<MadtEntry<'a>, AcpiError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining.is_empty() {
+            return None;
+        }
+        if self.remaining.len() < 2 {
+            self.remaining = &[];
+            return Some(Err(AcpiError::Truncated));
+        }
+        let kind = self.remaining[0];
+        let length = self.remaining[1] as usize;
+        if length < 2 {
+            self.remaining = &[];
+            return Some(Err(AcpiError::InvalidLength));
+        }
+        if length > self.remaining.len() {
+            self.remaining = &[];
+            return Some(Err(AcpiError::Truncated));
+        }
+        let entry = &self.remaining[..length];
+        self.remaining = &self.remaining[length..];
+
+        let parsed = match kind {
+            0 if length >= 8 => MadtEntry::LocalApic {
+                processor_id: entry[2],
+                apic_id: entry[3],
+                flags: u32::from_le_bytes(entry[4..8].try_into().ok()?),
+            },
+            1 if length >= 12 => MadtEntry::IoApic {
+                apic_id: entry[2],
+                address: u32::from_le_bytes(entry[4..8].try_into().ok()?),
+                global_interrupt_base: u32::from_le_bytes(entry[8..12].try_into().ok()?),
+            },
+            2 if length >= 10 => MadtEntry::InterruptSourceOverride {
+                bus: entry[2],
+                source: entry[3],
+                global_interrupt: u32::from_le_bytes(entry[4..8].try_into().ok()?),
+                flags: u16::from_le_bytes(entry[8..10].try_into().ok()?),
+            },
+            3 if length >= 8 => MadtEntry::NmiSource {
+                flags: u16::from_le_bytes(entry[2..4].try_into().ok()?),
+                global_interrupt: u32::from_le_bytes(entry[4..8].try_into().ok()?),
+            },
+            4 if length >= 6 => MadtEntry::LocalApicNmi {
+                processor_id: entry[2],
+                flags: u16::from_le_bytes(entry[3..5].try_into().ok()?),
+                lint: entry[5],
+            },
+            5 if length >= 12 => MadtEntry::LocalApicAddressOverride {
+                address: u64::from_le_bytes(entry[4..12].try_into().ok()?),
+            },
+            6 if length >= 16 => MadtEntry::IoSapic {
+                apic_id: entry[2],
+                global_interrupt_base: u32::from_le_bytes(entry[4..8].try_into().ok()?),
+                address: u64::from_le_bytes(entry[8..16].try_into().ok()?),
+            },
+            8 if length >= 16 => MadtEntry::PlatformInterruptSource {
+                flags: u16::from_le_bytes(entry[2..4].try_into().ok()?),
+                interrupt_type: entry[4],
+                processor_id: entry[5],
+                processor_eid: entry[6],
+                io_sapic_vector: entry[7],
+                global_interrupt: u32::from_le_bytes(entry[8..12].try_into().ok()?),
+                source_flags: u16::from_le_bytes(entry[12..14].try_into().ok()?),
+            },
+            9 if length >= 16 => MadtEntry::X2Apic {
+                apic_id: u32::from_le_bytes(entry[4..8].try_into().ok()?),
+                flags: u32::from_le_bytes(entry[8..12].try_into().ok()?),
+                processor_uid: u32::from_le_bytes(entry[12..16].try_into().ok()?),
+            },
+            10 if length >= 12 => MadtEntry::X2ApicNmi {
+                flags: u16::from_le_bytes(entry[2..4].try_into().ok()?),
+                processor_uid: u32::from_le_bytes(entry[4..8].try_into().ok()?),
+                lint: entry[8],
+            },
+            7 if length >= 16 => MadtEntry::Unknown {
+                kind,
+                data: &entry[2..],
+            },
+            0..=10 => return Some(Err(AcpiError::InvalidLength)),
+            _ => MadtEntry::Unknown {
+                kind,
+                data: &entry[2..],
+            },
+        };
+        Some(Ok(parsed))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MadtSummary {
+    pub local_apic_address: u64,
+    pub flags: u32,
+    pub enabled_processors: usize,
+    pub io_apics: usize,
+}
+
+const MAX_ROOT_TABLE_ENTRIES: usize = 256;
+
+/// Read the RSDT/XSDT and locate the first valid MADT. The fixed scratch array
+/// keeps discovery bounded and avoids allocating before APIC setup.
+pub fn find_madt<R: TableReader>(
+    reader: &mut R,
+    root: RootTablePointer,
+) -> Result<Option<MadtSummary>, AcpiError> {
+    let mut addresses = [0u64; MAX_ROOT_TABLE_ENTRIES];
+    let count = {
+        let table = read_sdt(reader, root.address)?;
+        let mut entries = table.root_entries(root.kind)?;
+        let count = entries.len();
+        if count > MAX_ROOT_TABLE_ENTRIES {
+            return Err(AcpiError::InvalidLength);
+        }
+        for address in &mut addresses[..count] {
+            *address = entries.next().ok_or(AcpiError::Truncated)?;
+        }
+        count
+    };
+
+    for address in addresses[..count]
+        .iter()
+        .copied()
+        .filter(|address| *address != 0)
+    {
+        let Ok(table) = read_sdt(reader, address) else {
+            continue;
+        };
+        if table.signature != *b"APIC" {
+            continue;
+        }
+        let madt = Madt::parse(&table)?;
+        let mut summary = MadtSummary {
+            local_apic_address: madt.local_apic_address,
+            flags: madt.flags,
+            enabled_processors: 0,
+            io_apics: 0,
+        };
+        for entry in madt.entries() {
+            match entry? {
+                MadtEntry::LocalApic { flags, .. } | MadtEntry::X2Apic { flags, .. } => {
+                    if flags & 0b11 != 0 {
+                        summary.enabled_processors += 1;
+                    }
+                }
+                MadtEntry::IoApic { .. } | MadtEntry::IoSapic { .. } => {
+                    summary.io_apics += 1;
+                }
+                MadtEntry::LocalApicAddressOverride { address } => {
+                    if address == 0 || !address.is_multiple_of(4096) {
+                        return Err(AcpiError::InvalidAddress);
+                    }
+                    summary.local_apic_address = address;
+                }
+                _ => {}
+            }
+        }
+        if summary.local_apic_address == 0 || !summary.local_apic_address.is_multiple_of(4096) {
+            return Err(AcpiError::InvalidAddress);
+        }
+        return Ok(Some(summary));
+    }
+    Ok(None)
+}
+
+pub fn read_sdt<R: TableReader>(reader: &mut R, address: u64) -> Result<Sdt<'_>, AcpiError> {
+    if address == 0 || !address.is_multiple_of(4) {
+        return Err(AcpiError::InvalidAddress);
+    }
+    let length = {
+        let header = reader.read(address, SDT_HEADER_SIZE)?;
+        if header.len() < SDT_HEADER_SIZE {
+            return Err(AcpiError::Truncated);
+        }
+        let length =
+            u32::from_le_bytes(header[4..8].try_into().map_err(|_| AcpiError::Truncated)?) as usize;
+        if !(SDT_HEADER_SIZE..=MAX_SDT_SIZE).contains(&length) {
+            return Err(AcpiError::InvalidLength);
+        }
+        length
+    };
+    Sdt::parse(reader.read(address, length)?, None)
+}
+
+fn checksum_valid(bytes: &[u8]) -> bool {
+    bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AcpiError, Madt, MadtEntry, RootTableKind, RootTablePointer, Sdt, TableReader, find_madt,
+        parse_rsdp, read_rsdp, rsdp_length,
+    };
+    use std::{vec, vec::Vec};
+
+    fn set_checksum(bytes: &mut [u8], index: usize, range: core::ops::Range<usize>) {
+        bytes[index] = 0;
+        let sum = bytes[range.clone()]
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        bytes[index] = 0u8.wrapping_sub(sum);
+    }
+
+    fn rsdp_v2(rsdt: u32, xsdt: u64) -> [u8; 36] {
+        let mut bytes = [0u8; 36];
+        bytes[..8].copy_from_slice(b"RSD PTR ");
+        bytes[15] = 2;
+        bytes[16..20].copy_from_slice(&rsdt.to_le_bytes());
+        bytes[20..24].copy_from_slice(&36u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&xsdt.to_le_bytes());
+        set_checksum(&mut bytes, 8, 0..20);
+        set_checksum(&mut bytes, 32, 0..36);
+        bytes
+    }
+
+    fn sdt(signature: [u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 36 + body.len()];
+        bytes[..4].copy_from_slice(&signature);
+        let length = bytes.len() as u32;
+        bytes[4..8].copy_from_slice(&length.to_le_bytes());
+        bytes[8] = 1;
+        bytes[36..].copy_from_slice(body);
+        let checksum_index = 9;
+        set_checksum(&mut bytes, checksum_index, 0..length as usize);
+        bytes
+    }
+
+    struct FakeReader {
+        tables: Vec<(u64, Vec<u8>)>,
+    }
+
+    impl TableReader for FakeReader {
+        fn read(&mut self, address: u64, size: usize) -> Result<&[u8], AcpiError> {
+            for (base, bytes) in &self.tables {
+                let Some(offset) = address
+                    .checked_sub(*base)
+                    .and_then(|n| usize::try_from(n).ok())
+                else {
+                    continue;
+                };
+                let Some(end) = offset.checked_add(size) else {
+                    return Err(AcpiError::InvalidAddress);
+                };
+                if let Some(range) = bytes.get(offset..end) {
+                    return Ok(range);
+                }
+            }
+            Err(AcpiError::InvalidAddress)
+        }
+    }
+
+    #[test]
+    fn prefers_a_valid_xsdt_and_falls_back_to_rsdt() {
+        let bytes = rsdp_v2(0x1234_0000, 0x1234_5678_9abc_def0);
+        assert_eq!(
+            parse_rsdp(&bytes),
+            Ok(RootTablePointer {
+                revision: 2,
+                kind: RootTableKind::Xsdt,
+                address: 0x1234_5678_9abc_def0,
+            })
+        );
+        assert_eq!(
+            parse_rsdp(&rsdp_v2(0x1234_0000, 0)),
+            Ok(RootTablePointer {
+                revision: 2,
+                kind: RootTableKind::Rsdt,
+                address: 0x1234_0000,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_bad_rsdp_signature_checksum_and_declared_length() {
+        let mut bytes = rsdp_v2(0x1000, 0x2000);
+        bytes[0] = b'X';
+        assert_eq!(parse_rsdp(&bytes), Err(AcpiError::BadSignature));
+
+        let mut bytes = rsdp_v2(0x1000, 0x2000);
+        bytes[8] ^= 1;
+        assert_eq!(parse_rsdp(&bytes), Err(AcpiError::BadChecksum));
+
+        let mut bytes = rsdp_v2(0x1000, 0x2000);
+        bytes[20..24].copy_from_slice(&4097u32.to_le_bytes());
+        set_checksum(&mut bytes, 32, 0..36);
+        assert_eq!(parse_rsdp(&bytes), Err(AcpiError::InvalidLength));
+    }
+
+    #[test]
+    fn parses_sdt_checksum_and_root_entry_widths() {
+        let body = [0x00, 0x10, 0, 0, 0x00, 0x20, 0, 0];
+        let bytes = sdt(*b"RSDT", &body);
+        let table = Sdt::parse(&bytes, Some(*b"RSDT")).unwrap();
+        let entries: Vec<_> = table.root_entries(RootTableKind::Rsdt).unwrap().collect();
+        assert_eq!(entries, [0x1000, 0x2000]);
+
+        let body = [0x00, 0x10, 0, 0, 0, 0, 0, 0];
+        let bytes = sdt(*b"XSDT", &body);
+        let table = Sdt::parse(&bytes, Some(*b"XSDT")).unwrap();
+        let entries: Vec<_> = table.root_entries(RootTableKind::Xsdt).unwrap().collect();
+        assert_eq!(entries, [0x1000]);
+    }
+
+    #[test]
+    fn parses_madt_processor_and_io_apic_entries() {
+        let mut body = Vec::from([0u8; 8]);
+        body[..4].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        let mut processor = [0u8; 8];
+        processor[..2].copy_from_slice(&[0, 8]);
+        processor[2..4].copy_from_slice(&[3, 7]);
+        processor[4..8].copy_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&processor);
+        let mut io_apic = [0u8; 12];
+        io_apic[..2].copy_from_slice(&[1, 12]);
+        io_apic[2] = 2;
+        io_apic[4..8].copy_from_slice(&0xfec0_0000u32.to_le_bytes());
+        io_apic[8..12].copy_from_slice(&24u32.to_le_bytes());
+        body.extend_from_slice(&io_apic);
+
+        let bytes = sdt(*b"APIC", &body);
+        let table = Sdt::parse(&bytes, Some(*b"APIC")).unwrap();
+        let madt = Madt::parse(&table).unwrap();
+        assert_eq!(madt.local_apic_address, 0xfee0_0000);
+        let entries: Vec<_> = madt.entries().collect();
+        assert_eq!(
+            entries,
+            [
+                Ok(MadtEntry::LocalApic {
+                    processor_id: 3,
+                    apic_id: 7,
+                    flags: 1,
+                }),
+                Ok(MadtEntry::IoApic {
+                    apic_id: 2,
+                    address: 0xfec0_0000,
+                    global_interrupt_base: 24,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_madt_entry_lengths_and_bounds() {
+        let mut body = Vec::from([0u8; 8]);
+        body.extend_from_slice(&[0, 0]);
+        let bytes = sdt(*b"APIC", &body);
+        let table = Sdt::parse(&bytes, Some(*b"APIC")).unwrap();
+        assert_eq!(
+            Madt::parse(&table).unwrap().entries().next(),
+            Some(Err(AcpiError::InvalidLength))
+        );
+
+        let mut body = Vec::from([0u8; 8]);
+        body.extend_from_slice(&[1, 12, 0, 0]);
+        let bytes = sdt(*b"APIC", &body);
+        let table = Sdt::parse(&bytes, Some(*b"APIC")).unwrap();
+        assert_eq!(
+            Madt::parse(&table).unwrap().entries().next(),
+            Some(Err(AcpiError::Truncated))
+        );
+    }
+
+    #[test]
+    fn reads_rsdp_extent_before_accepting_extended_data() {
+        let bytes = rsdp_v2(0x1234_0000, 0x2000_0000);
+        assert_eq!(rsdp_length(&bytes[..20]), Err(AcpiError::Truncated));
+        assert_eq!(rsdp_length(&bytes), Ok(36));
+        assert_eq!(rsdp_length(&[0; 20]), Err(AcpiError::BadSignature));
+    }
+
+    #[test]
+    fn reads_rsdp_xsdt_and_discovers_madt_with_bounded_tables() {
+        let rsdp_address = 0x1000u64;
+        let xsdt_address = 0x2000u64;
+        let madt_address = 0x3000u64;
+        let rsdp = rsdp_v2(0, xsdt_address);
+        let xsdt = sdt(*b"XSDT", &madt_address.to_le_bytes());
+
+        let mut body = Vec::from([0u8; 8]);
+        body[..4].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        let mut processor = [0u8; 8];
+        processor[..4].copy_from_slice(&[0, 8, 1, 2]);
+        processor[4..8].copy_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&processor);
+        let mut io_apic = [0u8; 12];
+        io_apic[..2].copy_from_slice(&[1, 12]);
+        io_apic[2] = 3;
+        io_apic[4..8].copy_from_slice(&0xfec0_0000u32.to_le_bytes());
+        io_apic[8..12].copy_from_slice(&24u32.to_le_bytes());
+        body.extend_from_slice(&io_apic);
+        let madt = sdt(*b"APIC", &body);
+
+        let mut reader = FakeReader {
+            tables: vec![
+                (rsdp_address, rsdp.to_vec()),
+                (xsdt_address, xsdt),
+                (madt_address, madt),
+            ],
+        };
+        let root = read_rsdp(&mut reader, rsdp_address).unwrap();
+        assert_eq!(root.kind, RootTableKind::Xsdt);
+        let summary = find_madt(&mut reader, root).unwrap().unwrap();
+        assert_eq!(summary.local_apic_address, 0xfee0_0000);
+        assert_eq!(summary.enabled_processors, 1);
+        assert_eq!(summary.io_apics, 1);
+    }
+
+    #[test]
+    fn rejects_truncated_tables_bad_checksums_and_partial_root_entries() {
+        assert_eq!(Sdt::parse(&[0; 10], None).err(), Some(AcpiError::Truncated));
+        let mut bytes = sdt(*b"RSDT", &[0x00, 0x10, 0, 0]);
+        bytes[36] ^= 1;
+        assert_eq!(
+            Sdt::parse(&bytes, Some(*b"RSDT")).err(),
+            Some(AcpiError::BadChecksum)
+        );
+
+        let bytes = sdt(*b"XSDT", &[1, 2, 3, 4]);
+        let table = Sdt::parse(&bytes, Some(*b"XSDT")).unwrap();
+        assert_eq!(
+            table.root_entries(RootTableKind::Xsdt).err(),
+            Some(AcpiError::InvalidLength)
+        );
+    }
+}

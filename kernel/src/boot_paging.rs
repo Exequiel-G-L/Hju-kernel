@@ -1,0 +1,274 @@
+//! Bootstrap page-table arena and safe-copy preparation for the active UEFI root.
+use core::{
+    arch::{asm, x86_64::__cpuid},
+    ptr::NonNull,
+};
+use egl_kernel::paging::{MapError, Mapper, PAGE_SIZE, PageIndices, PageTable, TableMemory};
+use egl_kernel::{paging::PageFlags, sync::SpinMutex};
+
+const BOOTSTRAP_TABLE_COUNT: usize = 64;
+
+// The pool is inside the loaded kernel image, so the active UEFI mappings
+// already cover it. These frames remain reserved as LOADER_CODE after handoff.
+static mut BOOTSTRAP_TABLES: [PageTable; BOOTSTRAP_TABLE_COUNT] =
+    [PageTable::zeroed(); BOOTSTRAP_TABLE_COUNT];
+static ACTIVE_MAPPER: SpinMutex<Option<Mapper<EarlyTableMemory>>> = SpinMutex::new(None);
+
+pub struct PreparedRoot {
+    mapper: Mapper<EarlyTableMemory>,
+    pub source_root: u64,
+    pub physical_bits: u8,
+}
+
+impl PreparedRoot {
+    /// Verify that every page in a byte range is mapped to the same physical
+    /// address. This is used before reading firmware tables through identity
+    /// pointers.
+    pub fn validate_identity_range(&mut self, address: u64, size: u64) -> Result<(), MapError> {
+        if size == 0 {
+            return Err(MapError::InvalidRange);
+        }
+        let end = address.checked_add(size).ok_or(MapError::InvalidRange)?;
+        PageIndices::from_virtual(address)?;
+        PageIndices::from_virtual(end - 1)?;
+        let mut page = address & !(PAGE_SIZE - 1);
+        let last_page = (end - 1) & !(PAGE_SIZE - 1);
+        loop {
+            if self.mapper.translate(page)?.physical_address != page {
+                return Err(MapError::NonIdentityMapping);
+            }
+            if page == last_page {
+                break;
+            }
+            page = page.checked_add(PAGE_SIZE).ok_or(MapError::InvalidRange)?;
+        }
+        Ok(())
+    }
+
+    /// Set permissions over a half-open virtual address range before activating
+    /// this private root. Huge leaves are split as needed.
+    pub fn protect_range(
+        &mut self,
+        start: u64,
+        end: u64,
+        flags: PageFlags,
+    ) -> Result<(), MapError> {
+        if start >= end {
+            return Err(MapError::InvalidRange);
+        }
+        PageIndices::from_virtual(start)?;
+        PageIndices::from_virtual(end - 1)?;
+        let first_page = start & !(PAGE_SIZE - 1);
+        let last_page = (end - 1) & !(PAGE_SIZE - 1);
+        let mut address = first_page;
+        loop {
+            self.mapper.protect_4k(address, flags)?;
+            if address == last_page {
+                break;
+            }
+            address = address
+                .checked_add(PAGE_SIZE)
+                .ok_or(MapError::InvalidRange)?;
+        }
+        Ok(())
+    }
+
+    /// Validate critical live pointers and activate the fully cloned root.
+    pub fn activate(mut self, critical_addresses: &[u64]) -> Result<u64, MapError> {
+        let mut active_mapper = ACTIVE_MAPPER.lock_irqsave();
+        if active_mapper.is_some() {
+            return Err(MapError::ActiveRootAlreadyInstalled);
+        }
+        let stack_pointer: u64;
+        // SAFETY: reading RSP is valid at ring 0; interrupts remain disabled.
+        unsafe {
+            asm!("mov {}, rsp", out(reg) stack_pointer, options(nomem, nostack, preserves_flags));
+        }
+        self.mapper.translate(stack_pointer)?;
+        for &address in critical_addresses {
+            self.mapper.translate(address)?;
+        }
+        let pool_start = table_pool_address();
+        let pool_bytes = (BOOTSTRAP_TABLE_COUNT as u64)
+            .checked_mul(PAGE_SIZE)
+            .ok_or(MapError::InvalidTableFrame)?;
+        if !pool_start.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::InvalidTableFrame);
+        }
+        for offset in (0..pool_bytes).step_by(PAGE_SIZE as usize) {
+            let address = pool_start
+                .checked_add(offset)
+                .ok_or(MapError::InvalidTableFrame)?;
+            let physical = self.mapper.translate(address)?.physical_address;
+            if physical != address {
+                return Err(MapError::InvalidTableFrame);
+            }
+        }
+        let root = self.mapper.root_frame();
+        // SAFETY: the root is a complete clone of the live four-level tree;
+        // all critical current addresses were confirmed mapped above.
+        unsafe {
+            egl_kernel::paging::activate_root(root, self.physical_bits)?;
+        }
+        *active_mapper = Some(self.mapper);
+        Ok(root)
+    }
+}
+
+/// Map a page in the active kernel root and invalidate its local TLB entry.
+/// This bootstrap interface requires a single CPU and interrupts disabled;
+/// SMP use needs inter-processor TLB shootdown support.
+pub fn map_4k(
+    virtual_address: u64,
+    physical_address: u64,
+    flags: PageFlags,
+) -> Result<(), MapError> {
+    let mut active = ACTIVE_MAPPER.lock_irqsave();
+    let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
+    mapper.map_4k(virtual_address, physical_address, flags)?;
+    // SAFETY: executing in ring 0; the mapper validated this canonical address,
+    // and its lock serializes local edits. Interrupts remain disabled at boot.
+    unsafe { egl_kernel::paging::invalidate_page(virtual_address) }
+}
+
+/// Map one 2 MiB page in the active root and invalidate its local TLB entry.
+/// This bootstrap interface requires a single CPU; SMP use needs TLB shootdown.
+pub fn map_2m(
+    virtual_address: u64,
+    physical_address: u64,
+    flags: PageFlags,
+) -> Result<(), MapError> {
+    let mut active = ACTIVE_MAPPER.lock_irqsave();
+    let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
+    mapper.map_2m(virtual_address, physical_address, flags)?;
+    // SAFETY: the mapper validated this address and this CPU runs at ring 0.
+    unsafe { egl_kernel::paging::invalidate_page(virtual_address) }
+}
+
+/// Remove a page from the active kernel root and invalidate its local TLB entry.
+/// This returns the physical frame; the caller owns deciding when it is reusable.
+/// This bootstrap interface requires a single CPU and interrupts disabled.
+pub fn unmap_4k(virtual_address: u64) -> Result<u64, MapError> {
+    let mut active = ACTIVE_MAPPER.lock_irqsave();
+    let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
+    let frame = mapper.unmap_4k(virtual_address)?;
+    // SAFETY: the address was validated by unmap_4k and this CPU runs at ring 0.
+    unsafe { egl_kernel::paging::invalidate_page(virtual_address)? };
+    Ok(frame)
+}
+
+/// Remove one 2 MiB mapping from the active root and invalidate its local TLB
+/// entry. SMP use requires TLB shootdown on every CPU using this root.
+pub fn unmap_2m(virtual_address: u64) -> Result<u64, MapError> {
+    let mut active = ACTIVE_MAPPER.lock_irqsave();
+    let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
+    let frame = mapper.unmap_2m(virtual_address)?;
+    // SAFETY: the address was validated by unmap_2m and this CPU runs at ring 0.
+    unsafe { egl_kernel::paging::invalidate_page(virtual_address)? };
+    Ok(frame)
+}
+
+pub fn translate(virtual_address: u64) -> Result<u64, MapError> {
+    ACTIVE_MAPPER
+        .lock_irqsave()
+        .as_mut()
+        .ok_or(MapError::NoActiveRoot)?
+        .translate(virtual_address)
+        .map(|translation| translation.physical_address)
+}
+
+struct EarlyTableMemory {
+    next: usize,
+}
+
+unsafe impl TableMemory for EarlyTableMemory {
+    fn allocate_table_frame(&mut self) -> Option<u64> {
+        if self.next == BOOTSTRAP_TABLE_COUNT {
+            return None;
+        }
+        let pool = core::ptr::addr_of_mut!(BOOTSTRAP_TABLES).cast::<PageTable>();
+        // SAFETY: the index is bounded by the static pool length.
+        let frame = unsafe { pool.add(self.next) } as u64;
+        self.next += 1;
+        Some(frame)
+    }
+
+    unsafe fn table_ptr(&mut self, frame: u64) -> Option<NonNull<PageTable>> {
+        if !frame.is_multiple_of(PAGE_SIZE) {
+            return None;
+        }
+        let pool = core::ptr::addr_of_mut!(BOOTSTRAP_TABLES).cast::<PageTable>();
+        let start = pool as u64;
+        let end = start.checked_add((BOOTSTRAP_TABLE_COUNT as u64) * PAGE_SIZE)?;
+        let pointer = if (start..end).contains(&frame) {
+            // SAFETY: range check proves this indexes one of the reserved pool frames.
+            unsafe { pool.add(((frame - start) / PAGE_SIZE) as usize) }
+        } else {
+            // SAFETY: only the current UEFI root is accessed externally in this
+            // phase; x86_64 UEFI exposes its page-table frame in the active map.
+            frame as *mut PageTable
+        };
+        NonNull::new(pointer)
+    }
+}
+
+/// Clone the current PML4 into kernel-owned static storage without changing CR3.
+/// The cloned root keeps every firmware mapping intact by sharing lower levels.
+pub fn prepare_current_root(nx_enabled: bool) -> Result<PreparedRoot, MapError> {
+    let cr4: u64;
+    // SAFETY: CR4 is readable from the ring-0 kernel.
+    unsafe {
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+    if cr4 & (1 << 12) != 0 {
+        return Err(MapError::UnsupportedPagingMode);
+    }
+    let physical_bits = physical_address_bits()?;
+    let cr3: u64;
+    // SAFETY: CR3 is readable by the ring-0 kernel and contains the active PML4.
+    unsafe {
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+    }
+    let physical_mask = ((1u64 << physical_bits) - 1) & !(PAGE_SIZE - 1);
+    let source_root = cr3 & physical_mask;
+    // SAFETY: UEFI's active tables are mapped in the current address space and
+    // the arena is disjoint kernel-image storage that remains mapped as well.
+    let mapper = unsafe {
+        Mapper::clone_root_from(
+            source_root,
+            physical_bits,
+            nx_enabled,
+            EarlyTableMemory { next: 0 },
+        )?
+    };
+    Ok(PreparedRoot {
+        mapper,
+        source_root,
+        physical_bits,
+    })
+}
+
+pub fn physical_address_bits() -> Result<u8, MapError> {
+    let max_extended = __cpuid(0x8000_0000).eax;
+    let physical_bits = if max_extended >= 0x8000_0008 {
+        (__cpuid(0x8000_0008).eax & 0xff) as u8
+    } else {
+        36
+    };
+    if !(36..=52).contains(&physical_bits) {
+        return Err(MapError::InvalidPhysicalWidth);
+    }
+    Ok(physical_bits)
+}
+
+pub fn table_pool_address() -> u64 {
+    core::ptr::addr_of!(BOOTSTRAP_TABLES) as u64
+}
+
+pub fn active_mapper_addresses() -> [u64; 2] {
+    let start = core::ptr::addr_of!(ACTIVE_MAPPER) as u64;
+    [
+        start,
+        start + core::mem::size_of::<SpinMutex<Option<Mapper<EarlyTableMemory>>>>() as u64 - 1,
+    ]
+}

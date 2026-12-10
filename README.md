@@ -1,0 +1,64 @@
+# HJÚ OS — base inicial
+
+Base del ecosistema Hjú: cargador UEFI propio y kernel bare-metal escrito en Rust para x86_64 de 64 bits. El arranque usa UEFI y no depende de GRUB ni Limine.
+
+## Estructura
+
+```text
+bootloader-uefi/  Aplicación UEFI, lectura FAT, GOP y handoff
+kernel/           Kernel Rust no_std/no_main, linker script y UART COM1
+egl-format/       Formato EGL v1 de imagen arrancable y BootInfo compartidos
+scripts/          Gestor EGL, empaquetado del kernel, compilación y ejecución QEMU
+```
+
+La cabecera `.egl` v1 ocupa 32 bytes little-endian: magic `EGL\0`, versión `u16`, flags `u16`, `entry_offset u64`, `code_size u64` y `bss_size u64`. El empaquetador acepta solo ELF64 x86_64 `ET_EXEC` de dirección fija, rechaza segmentos W+X y dependencias de carga dinámica, y separa el BSS final del payload. El bootloader limita el tamaño, comprueba la longitud real y limpia el BSS.
+
+## Compilar
+
+Requisitos: Rust stable con targets `x86_64-unknown-uefi` y `x86_64-unknown-none`, Python 3, QEMU y firmware OVMF para ejecutar.
+
+```powershell
+rustup target add x86_64-unknown-uefi x86_64-unknown-none
+.\scripts\build.ps1
+cargo test -p egl-kernel --lib
+```
+
+El script compila por separado el cargador UEFI y el kernel bare-metal en debug, y crea `target\egl\KERNEL.EGL`. Para generar también el kernel optimizado release:
+
+```powershell
+cargo build -p egl-kernel --release --target x86_64-unknown-none
+python .\scripts\pack_egl.py .\target\x86_64-unknown-none\release\egl-kernel .\target\egl\KERNEL-RELEASE.EGL
+```
+
+Para arrancar el build debug en QEMU con OVMF:
+
+```powershell
+.\scripts\run-qemu.ps1 -OvmfCode 'C:\ruta\OVMF_CODE.fd' -OvmfVars 'C:\ruta\OVMF_VARS.fd'
+```
+
+QEMU presenta un volumen FAT con `EFI\BOOT\BOOTX64.EFI` y `EFI\EGL\KERNEL.EGL`. El banner `HJÚ OS kernel x86_64` sale por COM1. El framebuffer se describe en `BootInfo` cuando GOP ofrece uno lineal.
+
+## Alcance y dirección
+
+El foco de esta base es el kernel x86_64. Al entrar, desactiva interrupciones, configura COM1, habilita CR0.WP y NX cuando CPUID lo permite, e instala su propia GDT, TSS e IDT. Mantiene pilas IST de 16 KiB para NMI, doble fallo y fallo de página. El contrato `BootInfo` v2 entre cargador y kernel lleva versión y tamaño explícitos, además de pasar la dirección RSDP de ACPI desde las tablas de configuración UEFI cuando está disponible. El kernel verifica el RSDP y las tablas RSDT/XSDT/MADT contra el mapa UEFI y los mapeos identidad, e informa procesadores e I/O APIC detectados. Todavía falta mapear sus registros MMIO, programar APIC y arrancar los APs.
+
+Antes de salir de UEFI, el cargador reserva páginas `LOADER_DATA` para dos bitmaps dimensionados según la memoria convencional detectada. El kernel valida la versión y los rangos del mapa final, inicializa todas las páginas como reservadas y libera solo los marcos `CONVENTIONAL`; luego vuelve a reservar cualquier marco descrito también por una categoría no convencional, para que un solapamiento no libere memoria ocupada. Conserva la página nula, el kernel y las asignaciones del cargador, y limita los marcos al ancho físico informado por CPUID. El asignador procesa rangos y busca marcos por palabras de 64 bits, detecta rangos duplicados y doble liberación, y se comparte con un `SpinMutex`. Las operaciones globales de memoria y paginación usan `lock_irqsave`, que desactiva interrupciones locales en x86_64 durante la sección crítica y restaura el estado anterior al liberar el lock. El lock no se puede usar desde NMI ni desde excepciones síncronas que puedan interrumpir al titular.
+
+El kernel dispone de un `GlobalAlloc` con heap inicial fijo de 2 MiB, ubicado en memoria alineada y reservada dentro de la imagen del kernel. La imagen se enlaza como ejecutable estático en `0x200000`, sin relocaciones dinámicas que el cargador no pueda aplicar; el BSS queda como cola de la imagen EGL y se limpia al cargar. Su lista libre ordenada coalesce bloques contiguos, valida alineaciones altas y toma el mismo lock IRQ-safe. Esta base no amplía todavía el heap con marcos físicos nuevos; para ello falta un mapeo directo de memoria física y crecimiento del espacio virtual.
+
+La biblioteca `egl_kernel::paging` implementa primitivas x86_64 de cuatro niveles con mapeo y desmapeo de 4 KiB y 2 MiB, traducción de permisos efectivos, protección de páginas regulares y división de páginas enormes sin perder los vecinos. Durante el arranque, el kernel clona la jerarquía UEFI a un pool propio de 64 tablas (256 KiB), conserva páginas enormes y remapea la entrada PML4 recursiva. Protege `.text` como solo lectura y ejecutable, `.rodata` como solo lectura y no ejecutable, y `.data`/heap como lectura/escritura y no ejecutable cuando CPUID confirma NX. Antes del cambio de CR3 valida las extensiones de BootInfo, el mapa UEFI y el bitmap, las pilas y tablas GDT/IDT/TSS, y que cada página del pool de tablas tenga mapeo identidad. Conserva el mapper para mapear, desmapear y traducir páginas, pero sigue limitado a ese pool estático, un solo CPU y TLB local. La lectura de las tablas UEFI de origen presupone que sus marcos tienen mapeo identidad.
+
+Las bibliotecas de heap, paginación, marcos, mapa UEFI y sincronización se prueban con memoria simulada (`cargo test -p egl-kernel --lib`). Las primeras 32 excepciones imprimen vector, RIP, código de error y RFLAGS por COM1; el fallo de página también imprime CR2. Las IRQ siguen deshabilitadas y el arranque real aún requiere validación en QEMU. El idle usa `hlt`. Faltan APIC, arranque de APs, despacho de interrupciones, procesos y syscall ABI.
+
+El `.egl` de arranque del kernel mantiene la cabecera binaria v1. Los paquetes de aplicaciones usan un contenedor ZIP con manifiesto JSON, lista de archivos y hashes SHA-256; ambos se distinguen por su contenido. El gestor local `scripts/egl.py` puede crear, inspeccionar, verificar e instalar paquetes x86_64. Todavía no hay repositorio remoto, resolución de dependencias, firma criptográfica ni actualización/desinstalación transaccional.
+
+Ejemplo de paquete local:
+
+```powershell
+python .\scripts\egl.py pack .\mi-app .\mi-app.egl --name mi-app --version 1.0.0
+python .\scripts\egl.py verify .\mi-app.egl
+python .\scripts\egl.py info .\mi-app.egl
+python .\scripts\egl.py install .\mi-app.egl --root .\hju-root
+```
+
+El kernel se enlaza a `0x200000` y el loader solicita esas páginas exactas. Esta estrategia no reubica ELF ni crea un mapa directo de memoria física; sí clona la jerarquía UEFI a tablas propias y activa esa raíz tras validar los mapeos críticos. Tras `ExitBootServices`, el framebuffer depende de que el firmware mantenga accesible su mapeo.

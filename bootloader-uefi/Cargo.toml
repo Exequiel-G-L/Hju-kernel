@@ -1,0 +1,9 @@
+[package]
+name = "bootloader-uefi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+uefi = { version = "0.34", features = ["alloc", "global_allocator", "panic_handler", "logger"] }
+egl-format = { path = "../egl-format" }
