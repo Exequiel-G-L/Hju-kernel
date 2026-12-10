@@ -125,6 +125,7 @@ pub enum MapError {
     PermissionConflict,
     UnsupportedNx,
     RecursiveMapping,
+    UserAddressOutOfRange,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -285,6 +286,7 @@ impl<M: TableMemory> Mapper<M> {
         if flags.0 & !LEAF_FLAGS != 0 {
             return Err(MapError::InvalidFlags);
         }
+        self.validate_user_address(indices.pml4, flags)?;
         if flags.contains(PageFlags::NO_EXECUTE) && !self.nx_enabled {
             return Err(MapError::UnsupportedNx);
         }
@@ -329,6 +331,7 @@ impl<M: TableMemory> Mapper<M> {
         if flags.0 & !LEAF_FLAGS != 0 {
             return Err(MapError::InvalidFlags);
         }
+        self.validate_user_address(indices.pml4, flags)?;
         if flags.contains(PageFlags::NO_EXECUTE) && !self.nx_enabled {
             return Err(MapError::UnsupportedNx);
         }
@@ -432,6 +435,7 @@ impl<M: TableMemory> Mapper<M> {
         if flags.0 & !PERMISSION_FLAGS != 0 {
             return Err(MapError::InvalidFlags);
         }
+        self.validate_user_address(indices.pml4, flags)?;
         if flags.contains(PageFlags::NO_EXECUTE) && !self.nx_enabled {
             return Err(MapError::UnsupportedNx);
         }
@@ -671,6 +675,13 @@ impl<M: TableMemory> Mapper<M> {
     fn ensure_not_recursive(&self, pml4_index: usize) -> Result<(), MapError> {
         if self.recursive_slots[pml4_index / 64] & (1u64 << (pml4_index % 64)) != 0 {
             return Err(MapError::RecursiveMapping);
+        }
+        Ok(())
+    }
+
+    fn validate_user_address(&self, pml4_index: usize, flags: PageFlags) -> Result<(), MapError> {
+        if pml4_index >= ENTRY_COUNT / 2 && flags.contains(PageFlags::USER_READ_ONLY) {
+            return Err(MapError::UserAddressOutOfRange);
         }
         Ok(())
     }
@@ -1032,6 +1043,42 @@ mod tests {
         );
         assert_eq!(mapper.translate(va).unwrap().physical_address, 0x9000);
         assert_eq!(mapper.unmap_2m(va), Err(MapError::HugePageConflict));
+    }
+
+    #[test]
+    fn user_pages_are_restricted_to_the_lower_canonical_half() {
+        let mut mapper = mapper(true);
+        let high = 0xffff_9000_0000_0000;
+        let user_flags = PageFlags::USER_READ_WRITE;
+        assert_eq!(
+            mapper.map_4k(high, 0x9000, user_flags),
+            Err(MapError::UserAddressOutOfRange)
+        );
+        assert_eq!(
+            mapper.map_2m(high, 0x2000_0000, user_flags),
+            Err(MapError::UserAddressOutOfRange)
+        );
+
+        mapper
+            .map_4k(high, 0x9000, PageFlags::KERNEL_READ_WRITE)
+            .unwrap();
+        assert_eq!(
+            mapper.protect_4k(high, PageFlags::USER_READ_ONLY),
+            Err(MapError::UserAddressOutOfRange)
+        );
+        let translated = mapper.translate(high).unwrap();
+        assert!(translated.flags.contains(PageFlags::KERNEL_READ_WRITE));
+        assert!(!translated.flags.contains(PageFlags::USER_READ_ONLY));
+
+        let low = 0x0000_4000_0000_0000;
+        mapper.map_2m(low, 0x4000_0000, user_flags).unwrap();
+        assert!(
+            mapper
+                .translate(low)
+                .unwrap()
+                .flags
+                .contains(PageFlags::USER_READ_ONLY)
+        );
     }
 
     #[test]
