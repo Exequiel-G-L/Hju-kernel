@@ -36,6 +36,8 @@ pub enum AcpiError {
     InvalidAddress,
     MissingRootTable,
     WrongRootSignature,
+    TooManyProcessors,
+    DuplicateProcessor,
 }
 
 /// Parse an RSDP from a bounded byte slice, validating both legacy and
@@ -412,12 +414,41 @@ impl<'a> Iterator for MadtEntries<'a> {
     }
 }
 
+pub const MAX_MADT_PROCESSORS: usize = 256;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MadtProcessor {
+    pub apic_id: u32,
+    pub processor_uid: u32,
+    /// MADT flags: bit 0 is enabled and bit 1 is online-capable.
+    pub flags: u32,
+    pub x2apic: bool,
+}
+
+impl MadtProcessor {
+    const EMPTY: Self = Self {
+        apic_id: 0,
+        processor_uid: 0,
+        flags: 0,
+        x2apic: false,
+    };
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MadtSummary {
     pub local_apic_address: u64,
     pub flags: u32,
+    pub processors: [MadtProcessor; MAX_MADT_PROCESSORS],
+    pub processor_count: usize,
     pub enabled_processors: usize,
+    pub online_capable_processors: usize,
     pub io_apics: usize,
+}
+
+impl MadtSummary {
+    pub fn processor_entries(&self) -> &[MadtProcessor] {
+        &self.processors[..self.processor_count.min(MAX_MADT_PROCESSORS)]
+    }
 }
 
 const MAX_ROOT_TABLE_ENTRIES: usize = 256;
@@ -457,16 +488,40 @@ pub fn find_madt<R: TableReader>(
         let mut summary = MadtSummary {
             local_apic_address: madt.local_apic_address,
             flags: madt.flags,
+            processors: [MadtProcessor::EMPTY; MAX_MADT_PROCESSORS],
+            processor_count: 0,
             enabled_processors: 0,
+            online_capable_processors: 0,
             io_apics: 0,
         };
         for entry in madt.entries() {
             match entry? {
-                MadtEntry::LocalApic { flags, .. } | MadtEntry::X2Apic { flags, .. } => {
-                    if flags & 0b11 != 0 {
-                        summary.enabled_processors += 1;
-                    }
-                }
+                MadtEntry::LocalApic {
+                    processor_id,
+                    apic_id,
+                    flags,
+                } => record_processor(
+                    &mut summary,
+                    MadtProcessor {
+                        apic_id: apic_id.into(),
+                        processor_uid: processor_id.into(),
+                        flags,
+                        x2apic: false,
+                    },
+                )?,
+                MadtEntry::X2Apic {
+                    apic_id,
+                    flags,
+                    processor_uid,
+                } => record_processor(
+                    &mut summary,
+                    MadtProcessor {
+                        apic_id,
+                        processor_uid,
+                        flags,
+                        x2apic: true,
+                    },
+                )?,
                 MadtEntry::IoApic { .. } | MadtEntry::IoSapic { .. } => {
                     summary.io_apics += 1;
                 }
@@ -485,6 +540,22 @@ pub fn find_madt<R: TableReader>(
         return Ok(Some(summary));
     }
     Ok(None)
+}
+
+fn record_processor(summary: &mut MadtSummary, processor: MadtProcessor) -> Result<(), AcpiError> {
+    if summary.processor_count == MAX_MADT_PROCESSORS {
+        return Err(AcpiError::TooManyProcessors);
+    }
+    if summary.processor_entries().iter().any(|existing| {
+        existing.apic_id == processor.apic_id || existing.processor_uid == processor.processor_uid
+    }) {
+        return Err(AcpiError::DuplicateProcessor);
+    }
+    summary.processors[summary.processor_count] = processor;
+    summary.processor_count += 1;
+    summary.enabled_processors += usize::from(processor.flags & 1 != 0);
+    summary.online_capable_processors += usize::from(processor.flags & 2 != 0);
+    Ok(())
 }
 
 pub fn read_sdt<R: TableReader>(reader: &mut R, address: u64) -> Result<Sdt<'_>, AcpiError> {
@@ -707,6 +778,12 @@ mod tests {
         processor[..4].copy_from_slice(&[0, 8, 1, 2]);
         processor[4..8].copy_from_slice(&1u32.to_le_bytes());
         body.extend_from_slice(&processor);
+        let mut x2_processor = [0u8; 16];
+        x2_processor[..2].copy_from_slice(&[9, 16]);
+        x2_processor[4..8].copy_from_slice(&0x1234u32.to_le_bytes());
+        x2_processor[8..12].copy_from_slice(&3u32.to_le_bytes());
+        x2_processor[12..16].copy_from_slice(&0x100u32.to_le_bytes());
+        body.extend_from_slice(&x2_processor);
         let mut io_apic = [0u8; 12];
         io_apic[..2].copy_from_slice(&[1, 12]);
         io_apic[2] = 3;
@@ -726,8 +803,67 @@ mod tests {
         assert_eq!(root.kind, RootTableKind::Xsdt);
         let summary = find_madt(&mut reader, root).unwrap().unwrap();
         assert_eq!(summary.local_apic_address, 0xfee0_0000);
-        assert_eq!(summary.enabled_processors, 1);
+        assert_eq!(summary.processor_count, 2);
+        assert_eq!(summary.enabled_processors, 2);
+        assert_eq!(summary.online_capable_processors, 1);
+        assert_eq!(
+            summary.processor_entries(),
+            [
+                super::MadtProcessor {
+                    apic_id: 2,
+                    processor_uid: 1,
+                    flags: 1,
+                    x2apic: false,
+                },
+                super::MadtProcessor {
+                    apic_id: 0x1234,
+                    processor_uid: 0x100,
+                    flags: 3,
+                    x2apic: true,
+                },
+            ]
+        );
         assert_eq!(summary.io_apics, 1);
+    }
+
+    #[test]
+    fn rejects_duplicate_processor_uids_or_apic_ids_in_madt() {
+        assert_eq!(
+            find_madt_with_local_apics([(1, 7), (2, 7)]),
+            Err(AcpiError::DuplicateProcessor)
+        );
+        assert_eq!(
+            find_madt_with_local_apics([(1, 7), (1, 8)]),
+            Err(AcpiError::DuplicateProcessor)
+        );
+    }
+
+    fn find_madt_with_local_apics(
+        processors: [(u8, u8); 2],
+    ) -> Result<Option<super::MadtSummary>, AcpiError> {
+        let rsdp_address = 0x1000u64;
+        let xsdt_address = 0x2000u64;
+        let madt_address = 0x3000u64;
+        let rsdp = rsdp_v2(0, xsdt_address);
+        let xsdt = sdt(*b"XSDT", &madt_address.to_le_bytes());
+        let mut body = Vec::from([0u8; 8]);
+        body[..4].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        for (uid, apic_id) in processors {
+            let mut processor = [0u8; 8];
+            processor[..4].copy_from_slice(&[0, 8, uid, apic_id]);
+            processor[4..8].copy_from_slice(&1u32.to_le_bytes());
+            body.extend_from_slice(&processor);
+        }
+        let madt = sdt(*b"APIC", &body);
+        let mut reader = FakeReader {
+            tables: vec![
+                (rsdp_address, rsdp.to_vec()),
+                (xsdt_address, xsdt),
+                (madt_address, madt),
+            ],
+        };
+        let root = read_rsdp(&mut reader, rsdp_address).unwrap();
+        find_madt(&mut reader, root)
     }
 
     #[test]
