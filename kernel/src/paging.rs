@@ -253,7 +253,8 @@ impl<M: TableMemory> Mapper<M> {
                 },
             )?;
         }
-        let recursive_slots = find_recursive_slots(&mut memory, new_root, address_mask, nx_enabled)?;
+        let recursive_slots =
+            find_recursive_slots(&mut memory, new_root, address_mask, nx_enabled)?;
         compiler_fence(Ordering::Release);
         Ok(Self {
             root: new_root,
