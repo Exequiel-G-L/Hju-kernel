@@ -268,12 +268,32 @@ pub fn allocate_frame() -> Result<Option<u64>, MapError> {
         .ok_or(MapError::AllocatorUnavailable)
 }
 
+/// Allocate a physically contiguous frame range with a power-of-two alignment.
+pub fn allocate_frames(count: u64, alignment_frames: u64) -> Result<Option<u64>, MapError> {
+    FRAME_ALLOCATOR
+        .lock_irqsave()
+        .as_mut()
+        .ok_or(MapError::AllocatorUnavailable)?
+        .allocate_frames(count, alignment_frames)
+        .map_err(MapError::FrameAllocator)
+}
+
 pub fn free_frame(address: u64) -> Result<(), MapError> {
     FRAME_ALLOCATOR
         .lock_irqsave()
         .as_mut()
         .ok_or(MapError::AllocatorUnavailable)?
         .free_frame(address)
+        .map_err(MapError::FrameAllocator)
+}
+
+/// Free a previously allocated physically contiguous frame range.
+pub fn free_frames(address: u64, count: u64) -> Result<(), MapError> {
+    FRAME_ALLOCATOR
+        .lock_irqsave()
+        .as_mut()
+        .ok_or(MapError::AllocatorUnavailable)?
+        .free_frames(address, count)
         .map_err(MapError::FrameAllocator)
 }
 

@@ -13,6 +13,7 @@ pub enum FrameError {
     BitmapTooSmall,
     PhysicalRangeTooLarge,
     InvalidRange,
+    InvalidAlignment,
     AlreadyAvailable,
     AlreadyReserved,
     MisalignedAddress,
@@ -171,62 +172,121 @@ impl<'a> FrameAllocator<'a> {
 
     /// Return the lowest-address available physical frame at or after the hint.
     pub fn allocate_frame(&mut self) -> Option<u64> {
-        if self.free_count == 0 {
-            return None;
+        self.allocate_frames(1, 1).ok().flatten()
+    }
+
+    /// Allocate a physically contiguous run of frames whose first frame obeys
+    /// `alignment_frames`. The alignment must be a nonzero power of two.
+    pub fn allocate_frames(
+        &mut self,
+        count: u64,
+        alignment_frames: u64,
+    ) -> Result<Option<u64>, FrameError> {
+        if count == 0 {
+            return Err(FrameError::InvalidRange);
         }
-        let frame = self
-            .find_free(self.search_hint..self.frame_count)
-            .or_else(|| self.find_free(0..self.search_hint))?;
-        self.set_reserved(frame, true).ok()?;
-        self.set_allocated(frame, true).ok()?;
-        self.free_count -= 1;
-        self.search_hint = if frame + 1 == self.frame_count {
-            0
-        } else {
-            frame + 1
+        if alignment_frames == 0 || !alignment_frames.is_power_of_two() {
+            return Err(FrameError::InvalidAlignment);
+        }
+        if count > self.free_count || count > self.frame_count {
+            return Ok(None);
+        }
+
+        let first_frame = self
+            .find_free_run(self.search_hint..self.frame_count, count, alignment_frames)
+            .or_else(|| self.find_free_run(0..self.frame_count, count, alignment_frames));
+        let Some(first_frame) = first_frame else {
+            return Ok(None);
         };
-        frame.checked_mul(FRAME_SIZE)
+        let end = self.checked_end(first_frame, count)?;
+        let free_count = self
+            .free_count
+            .checked_sub(count)
+            .ok_or(FrameError::Overflow)?;
+        let physical_address = first_frame
+            .checked_mul(FRAME_SIZE)
+            .ok_or(FrameError::Overflow)?;
+
+        update_bitmap_range(self.reserved, first_frame, end, true);
+        update_bitmap_range(self.allocated, first_frame, end, true);
+        self.free_count = free_count;
+        self.search_hint = if end == self.frame_count { 0 } else { end };
+        Ok(Some(physical_address))
     }
 
     /// Return a previously allocated physical frame to the available set.
     pub fn free_frame(&mut self, physical_address: u64) -> Result<(), FrameError> {
+        self.free_frames(physical_address, 1)
+    }
+
+    /// Free a physically contiguous run. The operation validates the whole
+    /// range before changing either bitmap, so partial frees cannot occur.
+    pub fn free_frames(&mut self, physical_address: u64, count: u64) -> Result<(), FrameError> {
         if !physical_address.is_multiple_of(FRAME_SIZE) {
             return Err(FrameError::MisalignedAddress);
         }
-        let frame = physical_address / FRAME_SIZE;
-        if frame >= self.frame_count {
-            return Err(FrameError::InvalidRange);
+        let first_frame = physical_address / FRAME_SIZE;
+        let end = self.checked_end(first_frame, count)?;
+        let first_word = first_frame / WORD_BITS;
+        let end_word = end.div_ceil(WORD_BITS);
+        for word_index in first_word..end_word {
+            let word =
+                usize::try_from(word_index).map_err(|_| FrameError::PhysicalRangeTooLarge)?;
+            let mask = word_range_mask(first_frame, end, word_index);
+            let reserved = *self.reserved.get(word).ok_or(FrameError::BitmapTooSmall)?;
+            let allocated = *self.allocated.get(word).ok_or(FrameError::BitmapTooSmall)?;
+            if reserved & mask != mask || allocated & mask != mask {
+                return Err(FrameError::DoubleFree);
+            }
         }
-        if !self.is_allocated(frame)? {
-            return Err(FrameError::DoubleFree);
-        }
-        self.set_reserved(frame, false)?;
-        self.set_allocated(frame, false)?;
-        self.free_count = self.free_count.checked_add(1).ok_or(FrameError::Overflow)?;
-        self.search_hint = self.search_hint.min(frame);
+        let free_count = self
+            .free_count
+            .checked_add(count)
+            .filter(|&free_count| free_count <= self.frame_count)
+            .ok_or(FrameError::Overflow)?;
+        update_bitmap_range(self.reserved, first_frame, end, false);
+        update_bitmap_range(self.allocated, first_frame, end, false);
+        self.free_count = free_count;
+        self.search_hint = self.search_hint.min(first_frame);
         Ok(())
     }
 
-    fn find_free(&self, range: core::ops::Range<u64>) -> Option<u64> {
-        if range.start >= range.end {
+    fn find_free_run(
+        &self,
+        range: core::ops::Range<u64>,
+        count: u64,
+        alignment_frames: u64,
+    ) -> Option<u64> {
+        if range.start >= range.end || count > range.end - range.start {
             return None;
         }
-        let first_word = range.start / WORD_BITS;
-        let end_word = range.end.div_ceil(WORD_BITS);
-        for word_index in first_word..end_word {
-            let word = usize::try_from(word_index).ok()?;
-            let reserved = *self.reserved.get(word)?;
-            let allocated = *self.allocated.get(word)?;
-            let candidates =
-                !reserved & !allocated & word_range_mask(range.start, range.end, word_index);
-            if candidates != 0 {
-                let frame = word_index * WORD_BITS + u64::from(candidates.trailing_zeros());
-                if frame < self.frame_count {
-                    return Some(frame);
+        let mut candidate = align_up(range.start, alignment_frames)?;
+        loop {
+            let end = candidate.checked_add(count)?;
+            if end > range.end {
+                return None;
+            }
+            let mut cursor = candidate;
+            while cursor < end {
+                let word_index = cursor / WORD_BITS;
+                let word_start = word_index * WORD_BITS;
+                let chunk_end = end.min(word_start + WORD_BITS);
+                let word = usize::try_from(word_index).ok()?;
+                let reserved = *self.reserved.get(word)?;
+                let allocated = *self.allocated.get(word)?;
+                let mask = word_range_mask(cursor, chunk_end, word_index);
+                let occupied = (reserved | allocated) & mask;
+                if occupied != 0 {
+                    let first_occupied = word_start + u64::from(occupied.trailing_zeros());
+                    candidate = align_up(first_occupied.checked_add(1)?, alignment_frames)?;
+                    break;
                 }
+                cursor = chunk_end;
+            }
+            if cursor == end {
+                return Some(candidate);
             }
         }
-        None
     }
 
     fn checked_end(&self, first_frame: u64, count: u64) -> Result<u64, FrameError> {
@@ -239,47 +299,25 @@ impl<'a> FrameAllocator<'a> {
         }
         Ok(end)
     }
+}
 
-    fn is_allocated(&self, frame: u64) -> Result<bool, FrameError> {
-        let word =
-            usize::try_from(frame / WORD_BITS).map_err(|_| FrameError::PhysicalRangeTooLarge)?;
-        let bit = frame % WORD_BITS;
-        let value = *self.allocated.get(word).ok_or(FrameError::BitmapTooSmall)?;
-        Ok(value & (1u64 << bit) != 0)
-    }
+fn align_up(value: u64, alignment: u64) -> Option<u64> {
+    value
+        .checked_add(alignment - 1)
+        .map(|value| value & !(alignment - 1))
+}
 
-    fn set_reserved(&mut self, frame: u64, reserved: bool) -> Result<(), FrameError> {
-        let word =
-            usize::try_from(frame / WORD_BITS).map_err(|_| FrameError::PhysicalRangeTooLarge)?;
-        let bit = frame % WORD_BITS;
-        let value = self
-            .reserved
-            .get_mut(word)
-            .ok_or(FrameError::BitmapTooSmall)?;
-        let mask = 1u64 << bit;
-        if reserved {
-            *value |= mask;
+fn update_bitmap_range(bitmap: &mut [u64], first_frame: u64, end: u64, set: bool) {
+    let first_word = first_frame / WORD_BITS;
+    let end_word = end.div_ceil(WORD_BITS);
+    for word_index in first_word..end_word {
+        let word = word_index as usize;
+        let mask = word_range_mask(first_frame, end, word_index);
+        if set {
+            bitmap[word] |= mask;
         } else {
-            *value &= !mask;
+            bitmap[word] &= !mask;
         }
-        Ok(())
-    }
-
-    fn set_allocated(&mut self, frame: u64, allocated: bool) -> Result<(), FrameError> {
-        let word =
-            usize::try_from(frame / WORD_BITS).map_err(|_| FrameError::PhysicalRangeTooLarge)?;
-        let bit = frame % WORD_BITS;
-        let value = self
-            .allocated
-            .get_mut(word)
-            .ok_or(FrameError::BitmapTooSmall)?;
-        let mask = 1u64 << bit;
-        if allocated {
-            *value |= mask;
-        } else {
-            *value &= !mask;
-        }
-        Ok(())
     }
 }
 
@@ -395,5 +433,66 @@ mod tests {
         assert_eq!(allocator.allocate_frame(), Some(129 * FRAME_SIZE));
         assert_eq!(allocator.allocate_frame(), Some(130 * FRAME_SIZE));
         assert_eq!(allocator.allocate_frame(), None);
+    }
+
+    #[test]
+    fn allocates_aligned_contiguous_frames_across_bitmap_words() {
+        let mut reserved = [0u64; 3];
+        let mut allocated = [0u64; 3];
+        let mut allocator = FrameAllocator::new(&mut reserved, &mut allocated, 131).unwrap();
+        allocator.make_available(56, 24).unwrap();
+
+        let address = allocator.allocate_frames(16, 8).unwrap().unwrap();
+        assert_eq!(address, 56 * FRAME_SIZE);
+        assert_eq!(allocator.available_frames(), 8);
+
+        // The failed range includes an unallocated frame and must not partially free.
+        assert_eq!(
+            allocator.free_frames(address, 17),
+            Err(FrameError::DoubleFree)
+        );
+        assert_eq!(allocator.available_frames(), 8);
+        allocator.free_frames(address, 16).unwrap();
+        assert_eq!(allocator.available_frames(), 24);
+        assert_eq!(allocator.allocate_frames(16, 8).unwrap(), Some(address));
+    }
+
+    #[test]
+    fn contiguous_allocator_respects_alignment_and_fragmentation() {
+        let mut reserved = [0u64; 2];
+        let mut allocated = [0u64; 2];
+        let mut allocator = FrameAllocator::new(&mut reserved, &mut allocated, 80).unwrap();
+        allocator.make_available(2, 20).unwrap();
+        allocator.reserve_range(8, 1).unwrap();
+
+        assert_eq!(allocator.allocate_frames(8, 8), Ok(None));
+        assert_eq!(allocator.available_frames(), 19);
+        let address = allocator.allocate_frames(8, 1).unwrap().unwrap();
+        assert_eq!(address, 9 * FRAME_SIZE);
+        allocator.free_frames(address, 8).unwrap();
+        assert_eq!(allocator.available_frames(), 19);
+    }
+
+    #[test]
+    fn contiguous_allocator_rejects_invalid_requests_without_changing_state() {
+        let mut reserved = [0u64; 1];
+        let mut allocated = [0u64; 1];
+        let mut allocator = FrameAllocator::new(&mut reserved, &mut allocated, 32).unwrap();
+        allocator.make_available(4, 8).unwrap();
+
+        assert_eq!(
+            allocator.allocate_frames(0, 1),
+            Err(FrameError::InvalidRange)
+        );
+        assert_eq!(
+            allocator.allocate_frames(1, 3),
+            Err(FrameError::InvalidAlignment)
+        );
+        assert_eq!(allocator.allocate_frames(9, 1), Ok(None));
+        assert_eq!(allocator.available_frames(), 8);
+        assert_eq!(
+            allocator.free_frames(FRAME_SIZE * 4 + 1, 2),
+            Err(FrameError::MisalignedAddress)
+        );
     }
 }
