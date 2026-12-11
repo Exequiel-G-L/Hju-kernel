@@ -1,16 +1,166 @@
 #![no_std]
 #![no_main]
-use core::{arch::asm, panic::PanicInfo};
+use core::{
+    alloc::{GlobalAlloc, Layout},
+    arch::asm,
+    panic::PanicInfo,
+};
 use egl_format::{
     BOOT_INFO_HAS_ACPI_RSDP, BOOT_INFO_HAS_MEMORY_MAP, BOOT_INFO_SIZE, BOOT_INFO_VERSION, BootInfo,
 };
 use egl_kernel::{
     acpi, apic, heap, memory,
     paging::{MapError, PAGE_SIZE, PageFlags},
+    sync::SpinMutex,
 };
 
+struct KernelGlobalAllocator {
+    heap: heap::LockedHeap,
+}
+
 #[global_allocator]
-static GLOBAL_ALLOCATOR: heap::LockedHeap = heap::LockedHeap::empty();
+static GLOBAL_ALLOCATOR: KernelGlobalAllocator = KernelGlobalAllocator {
+    heap: heap::LockedHeap::empty(),
+};
+
+struct HeapGrowthState {
+    base: u64,
+    next_offset: u64,
+}
+
+static HEAP_GROWTH: SpinMutex<HeapGrowthState> = SpinMutex::new(HeapGrowthState {
+    base: 0,
+    next_offset: 0,
+});
+const HEAP_VIRTUAL_WINDOW_SIZE: u64 = 1 << 39;
+const LARGE_PAGE_SIZE: u64 = 1 << 21;
+const LARGE_PAGE_FRAME_COUNT: u64 = LARGE_PAGE_SIZE / PAGE_SIZE;
+
+unsafe impl GlobalAlloc for KernelGlobalAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: this delegates the GlobalAlloc contract to the locked heap.
+        let pointer = unsafe { GlobalAlloc::alloc(&self.heap, layout) };
+        if !pointer.is_null() {
+            return pointer;
+        }
+        allocate_after_heap_growth(layout)
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: this delegates the GlobalAlloc contract to the locked heap.
+        unsafe { GlobalAlloc::dealloc(&self.heap, pointer, layout) };
+    }
+}
+
+fn allocate_after_heap_growth(layout: Layout) -> *mut u8 {
+    let mut growth = HEAP_GROWTH.lock_irqsave();
+    let mut pointer = unsafe { GlobalAlloc::alloc(&GLOBAL_ALLOCATOR.heap, layout) };
+    while pointer.is_null() && grow_global_heap_region(&mut growth) {
+        // SAFETY: each successful growth installs and registers a mapped heap
+        // region before the next allocation attempt.
+        pointer = unsafe { GlobalAlloc::alloc(&GLOBAL_ALLOCATOR.heap, layout) };
+    }
+    pointer
+}
+
+fn grow_global_heap_region(growth: &mut HeapGrowthState) -> bool {
+    if growth.base == 0 {
+        return false;
+    }
+    let flags = if arch::nx_enabled() {
+        PageFlags::KERNEL_READ_WRITE_NO_EXECUTE
+    } else {
+        PageFlags::KERNEL_READ_WRITE
+    };
+
+    let Some(large_offset) = growth
+        .next_offset
+        .checked_add(LARGE_PAGE_SIZE - 1)
+        .map(|offset| offset & !(LARGE_PAGE_SIZE - 1))
+    else {
+        return false;
+    };
+    let Some(large_end_offset) = large_offset.checked_add(LARGE_PAGE_SIZE) else {
+        return false;
+    };
+    if large_end_offset <= HEAP_VIRTUAL_WINDOW_SIZE
+        && let Some(virtual_address) = growth.base.checked_add(large_offset)
+        && let Ok(Some(physical_address)) =
+            memory::allocate_frames(LARGE_PAGE_FRAME_COUNT, LARGE_PAGE_FRAME_COUNT)
+    {
+        if let Ok(pat_index) =
+            boot_paging::physical_range_cache_pat_index(physical_address, LARGE_PAGE_SIZE)
+        {
+            if boot_paging::map_2m_with_pat_index(
+                virtual_address,
+                physical_address,
+                flags,
+                pat_index,
+            )
+            .is_ok()
+            {
+                // SAFETY: the just-installed mapping exclusively backs this region
+                // and remains present for the heap's lifetime.
+                if unsafe {
+                    GLOBAL_ALLOCATOR
+                        .heap
+                        .add_region(virtual_address as *mut u8, LARGE_PAGE_SIZE as usize)
+                }
+                .is_ok()
+                {
+                    growth.next_offset = large_end_offset;
+                    return true;
+                }
+                if boot_paging::unmap_2m(virtual_address) == Ok(physical_address) {
+                    let _ = memory::free_frames(physical_address, LARGE_PAGE_FRAME_COUNT);
+                }
+            } else {
+                let _ = memory::free_frames(physical_address, LARGE_PAGE_FRAME_COUNT);
+            }
+        } else {
+            let _ = memory::free_frames(physical_address, LARGE_PAGE_FRAME_COUNT);
+        }
+    }
+
+    let Some(page_end_offset) = growth.next_offset.checked_add(PAGE_SIZE) else {
+        return false;
+    };
+    if page_end_offset > HEAP_VIRTUAL_WINDOW_SIZE {
+        return false;
+    }
+    let Some(virtual_address) = growth.base.checked_add(growth.next_offset) else {
+        return false;
+    };
+    let Ok(Some(physical_address)) = memory::allocate_frame() else {
+        return false;
+    };
+    let Ok(pat_index) = boot_paging::physical_cache_pat_index(physical_address) else {
+        let _ = memory::free_frame(physical_address);
+        return false;
+    };
+    if boot_paging::map_4k_with_pat_index(virtual_address, physical_address, flags, pat_index)
+        .is_err()
+    {
+        let _ = memory::free_frame(physical_address);
+        return false;
+    }
+    // SAFETY: the just-installed mapping exclusively backs this region and
+    // remains present for the heap's lifetime.
+    if unsafe {
+        GLOBAL_ALLOCATOR
+            .heap
+            .add_region(virtual_address as *mut u8, PAGE_SIZE as usize)
+    }
+    .is_err()
+    {
+        if boot_paging::unmap_4k(virtual_address) == Ok(physical_address) {
+            let _ = memory::free_frame(physical_address);
+        }
+        return false;
+    }
+    growth.next_offset = page_end_offset;
+    true
+}
 
 #[repr(align(4096))]
 struct BootHeap([u8; heap::BOOT_HEAP_SIZE]);
@@ -40,7 +190,13 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
     let heap_start = unsafe { core::ptr::addr_of_mut!(BOOT_HEAP.0).cast::<u8>() };
     // SAFETY: this private, aligned BSS region is reserved for the kernel heap
     // and is initialized once before any code can allocate from it.
-    if unsafe { GLOBAL_ALLOCATOR.initialize(heap_start, heap::BOOT_HEAP_SIZE) }.is_err() {
+    if unsafe {
+        GLOBAL_ALLOCATOR
+            .heap
+            .initialize(heap_start, heap::BOOT_HEAP_SIZE)
+    }
+    .is_err()
+    {
         serial::write(b"boot error: kernel heap initialization failed\r\n");
         halt();
     }
@@ -329,19 +485,42 @@ fn activate_kernel_root(
         prepared.protect_range(start, end, flags)?;
     }
 
-    match boot_paging::cache_pat_msr() {
+    let direct_map_ready = match boot_paging::cache_pat_msr() {
         Ok(pat_msr) => match prepared.map_conventional_direct_map(info, pat_msr) {
             Ok(base) => {
                 serial::write(b"physical direct map ready at: 0x");
                 serial::write_hex(base);
                 serial::write(b"\r\n");
+                true
             }
-            Err(_) => serial::write(
-                b"physical direct map unavailable; continuing with firmware mappings\r\n",
-            ),
+            Err(_) => {
+                serial::write(
+                    b"physical direct map unavailable; continuing with firmware mappings\r\n",
+                );
+                false
+            }
         },
-        Err(_) => serial::write(b"physical direct map unavailable: IA32_PAT could not be read\r\n"),
-    }
+        Err(_) => {
+            serial::write(b"physical direct map unavailable: IA32_PAT could not be read\r\n");
+            false
+        }
+    };
+    let heap_window_base = if direct_map_ready {
+        match prepared.reserve_heap_window() {
+            Ok(base) => {
+                serial::write(b"heap virtual window reserved at: 0x");
+                serial::write_hex(base);
+                serial::write(b"\r\n");
+                Some(base)
+            }
+            Err(_) => {
+                serial::write(b"heap growth unavailable: no kernel virtual window\r\n");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let source_root = prepared.source_root;
     let Some(info_end) = last_address(boot_info as u64, info.size as u64) else {
@@ -353,8 +532,8 @@ fn activate_kernel_root(
     let Some(bitmap_end) = last_address(info.frame_bitmap_address, info.frame_bitmap_bytes) else {
         return Err(MapError::InvalidRange);
     };
-    let mut critical = [0u64; 33 + acpi::MAX_MADT_IO_APICS];
-    let mut critical_count = 32usize;
+    let mut critical = [0u64; 35 + acpi::MAX_MADT_IO_APICS];
+    let mut critical_count = 34usize;
     critical[0] = boot_info as u64;
     critical[1] = info_end;
     critical[2] = info.memory_map_address;
@@ -366,7 +545,7 @@ fn activate_kernel_root(
     critical[11] = _start as *const () as u64;
     critical[12..28].copy_from_slice(&arch::table_addresses());
     critical[28..30].copy_from_slice(&heap_addresses());
-    critical[30..32].copy_from_slice(&allocator_addresses());
+    critical[30..34].copy_from_slice(&allocator_addresses());
     match apic_startup {
         Some((state, address)) if state.mode != apic::ApicMode::X2Apic => {
             critical[critical_count] = address;
@@ -379,6 +558,11 @@ fn activate_kernel_root(
         critical_count += 1;
     }
     let root = prepared.activate(&critical[..critical_count])?;
+    if let Some(base) = heap_window_base {
+        let mut growth = HEAP_GROWTH.lock_irqsave();
+        growth.base = base;
+        growth.next_offset = 0;
+    }
     if let Some((state, local_apic_address)) = apic_startup {
         // SAFETY: IF is clear, ACPI marked this CPU as BSP, xAPIC's identity
         // page (when needed) is active as UC MMIO, and the expected enabled
@@ -472,10 +656,13 @@ fn heap_addresses() -> [u64; 2] {
     [start, start + heap::BOOT_HEAP_SIZE as u64 - 1]
 }
 
-fn allocator_addresses() -> [u64; 2] {
+fn allocator_addresses() -> [u64; 4] {
     let start = core::ptr::addr_of!(GLOBAL_ALLOCATOR) as u64;
+    let growth_start = core::ptr::addr_of!(HEAP_GROWTH) as u64;
     [
         start,
-        start + core::mem::size_of::<heap::LockedHeap>() as u64 - 1,
+        start + core::mem::size_of::<KernelGlobalAllocator>() as u64 - 1,
+        growth_start,
+        growth_start + core::mem::size_of::<SpinMutex<HeapGrowthState>>() as u64 - 1,
     ]
 }

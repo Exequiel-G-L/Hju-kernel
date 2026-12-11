@@ -5,7 +5,9 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use egl_format::BootInfo;
-use egl_kernel::paging::{MapError, Mapper, PAGE_SIZE, PageIndices, PageTable, TableMemory};
+use egl_kernel::paging::{
+    MapError, Mapper, PAGE_SIZE, PageIndices, PageTable, TableMemory, Translation,
+};
 use egl_kernel::{memory, paging::PageFlags, sync::SpinMutex};
 
 const BOOTSTRAP_TABLE_COUNT: usize = 64;
@@ -24,9 +26,27 @@ pub struct PreparedRoot {
     pub source_root: u64,
     pub physical_bits: u8,
     direct_map_base: Option<u64>,
+    heap_window_base: Option<u64>,
 }
 
 impl PreparedRoot {
+    /// Reserve one empty upper-half PML4 slot for future heap mappings.
+    /// Call after constructing the physical direct map so this slot cannot
+    /// overlap a ConventionalMemory alias.
+    pub fn reserve_heap_window(&mut self) -> Result<u64, MapError> {
+        if self.heap_window_base.is_some() {
+            return Err(MapError::AlreadyMapped);
+        }
+        let slot = self
+            .mapper
+            .find_empty_kernel_pml4_run(1)?
+            .ok_or(MapError::NoVirtualAddressSpace)?;
+        let base = kernel_window_base(slot);
+        PageIndices::from_virtual(base).map_err(|_| MapError::NoVirtualAddressSpace)?;
+        self.heap_window_base = Some(base);
+        Ok(base)
+    }
+
     /// Map every UEFI ConventionalMemory range into an unused upper-half
     /// virtual window at `base + physical_address`. Existing aliases are
     /// checked against UEFI cache attributes before any direct-map leaf is
@@ -57,7 +77,7 @@ impl PreparedRoot {
             .mapper
             .find_empty_kernel_pml4_run(slot_count)?
             .ok_or(MapError::NoVirtualAddressSpace)?;
-        let base = 0xffff_0000_0000_0000 | ((first_slot as u64) << 39);
+        let base = kernel_window_base(first_slot);
         let last_virtual = base
             .checked_add(highest_physical_end - 1)
             .ok_or(MapError::NoVirtualAddressSpace)?;
@@ -520,7 +540,12 @@ pub fn prepare_current_root(nx_enabled: bool) -> Result<PreparedRoot, MapError> 
         source_root,
         physical_bits,
         direct_map_base: None,
+        heap_window_base: None,
     })
+}
+
+fn kernel_window_base(slot: usize) -> u64 {
+    0xffff_0000_0000_0000 | ((slot as u64) << 39)
 }
 
 fn map_memory_error(error: memory::MapError) -> MapError {
@@ -581,6 +606,51 @@ pub fn cache_pat_msr() -> Result<u64, MapError> {
 
 /// Translate a physical address through the installed direct map.
 pub fn physical_to_virtual(physical_address: u64) -> Result<u64, MapError> {
+    translate_direct_map(physical_address).map(|(virtual_address, _)| virtual_address)
+}
+
+/// Return the PAT index used by the direct-map alias for this physical frame.
+pub fn physical_cache_pat_index(physical_address: u64) -> Result<u8, MapError> {
+    translate_direct_map(physical_address).map(|(_, translation)| translation.pat_index)
+}
+
+/// Return one PAT index only when every page in a physical range has the same
+/// direct-map cache policy.
+pub fn physical_range_cache_pat_index(physical_start: u64, size: u64) -> Result<u8, MapError> {
+    if size == 0 || !physical_start.is_multiple_of(PAGE_SIZE) || !size.is_multiple_of(PAGE_SIZE) {
+        return Err(MapError::InvalidRange);
+    }
+    let physical_end = physical_start
+        .checked_add(size)
+        .ok_or(MapError::InvalidRange)?;
+    let base = ACTIVE_DIRECT_MAP_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return Err(MapError::NoDirectMap);
+    }
+    let mut active = ACTIVE_MAPPER.lock_irqsave();
+    let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
+    let mut physical = physical_start;
+    let mut selected_index = None;
+    while physical < physical_end {
+        let virtual_address = base
+            .checked_add(physical)
+            .ok_or(MapError::PhysicalAddressOutOfRange)?;
+        let translation = mapper.translate(virtual_address)?;
+        if translation.physical_address != physical {
+            return Err(MapError::NotMapped);
+        }
+        if selected_index.is_some_and(|index| index != translation.pat_index) {
+            return Err(MapError::CacheTypeConflict);
+        }
+        selected_index = Some(translation.pat_index);
+        physical = physical
+            .checked_add(PAGE_SIZE)
+            .ok_or(MapError::InvalidRange)?;
+    }
+    selected_index.ok_or(MapError::InvalidRange)
+}
+
+fn translate_direct_map(physical_address: u64) -> Result<(u64, Translation), MapError> {
     let base = ACTIVE_DIRECT_MAP_BASE.load(Ordering::Acquire);
     if base == 0 {
         return Err(MapError::NoDirectMap);
@@ -596,7 +666,7 @@ pub fn physical_to_virtual(physical_address: u64) -> Result<u64, MapError> {
     if translation.physical_address != physical_address {
         return Err(MapError::NotMapped);
     }
-    Ok(virtual_address)
+    Ok((virtual_address, translation))
 }
 
 pub fn table_pool_address() -> u64 {
