@@ -63,3 +63,5 @@ python .\scripts\egl.py install .\mi-app.egl --root .\hju-root
 ```
 
 El kernel se enlaza a `0x200000` y el loader solicita esas páginas exactas. Esta estrategia no reubica ELF ni crea un mapa directo de memoria física; sí clona la jerarquía UEFI a tablas propias y activa esa raíz tras validar los mapeos críticos. Tras `ExitBootServices`, el framebuffer depende de que el firmware mantenga accesible su mapeo.
+
+La capa de arquitectura codifica y emite IPI fixed/INIT/SIPI por xAPIC o x2APIC. xAPIC espera el estado de envío con un límite; x2APIC escribe su ICR MSR y no ofrece confirmación de que el destino haya atendido la interrupción. Esta primitiva aún no está conectada a un protocolo de arranque: los AP siguen descubiertos, no online, y ningún TLB shootdown entre CPUs está activo.

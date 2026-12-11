@@ -335,6 +335,8 @@ static LOCAL_APIC_EOI_BASE: AtomicU64 = AtomicU64::new(0);
 static INTERRUPT_COUNTS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 const LOCAL_APIC_EOI_XAPIC: u8 = 1;
 const LOCAL_APIC_EOI_X2APIC: u8 = 2;
+const X2APIC_ICR_MSR: u32 = 0x830;
+const MAX_XAPIC_IPI_POLLS: usize = 1_000_000;
 
 unsafe extern "C" {
     fn hju_exception_unknown() -> !;
@@ -636,6 +638,78 @@ pub unsafe fn enable_and_initialize_local_apic(
             Ok(version)
         }
     }
+}
+
+#[allow(dead_code)] // Used when the AP startup path begins issuing IPIs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IpiSendError {
+    LocalApicUnavailable,
+    InvalidCommand(apic::IpiEncodingError),
+    DeliveryTimeout,
+}
+
+/// Send one IPI through the Local APIC configured for the current CPU.
+///
+/// xAPIC delivery is polled with a finite bound. x2APIC ICR writes are
+/// asynchronous and have no delivery-status bit; this reports that the WRMSR
+/// command was issued, not that the target has handled it.
+///
+/// # Safety
+/// The current CPU's Local APIC must be enabled and configured in the mode
+/// published by `enable_and_initialize_local_apic`. For xAPIC, the Local APIC
+/// page must remain mapped as writable, supervisor UC memory. The caller must
+/// serialize ICR writes made by other contexts on this same CPU.
+#[allow(dead_code)] // AP startup and TLB shootdown will use this interface.
+pub unsafe fn send_local_apic_ipi(command: apic::IpiCommand) -> Result<(), IpiSendError> {
+    match LOCAL_APIC_EOI_MODE.load(Ordering::Acquire) {
+        LOCAL_APIC_EOI_XAPIC => {
+            let (high, low) =
+                apic::encode_xapic_ipi(command).map_err(IpiSendError::InvalidCommand)?;
+            let base = LOCAL_APIC_EOI_BASE.load(Ordering::Relaxed);
+            if base == 0 {
+                return Err(IpiSendError::LocalApicUnavailable);
+            }
+            let high_register = (base + u64::from(apic::APIC_REG_ICR_HIGH)) as *mut u32;
+            let low_register = (base + u64::from(apic::APIC_REG_ICR_LOW)) as *mut u32;
+            // SAFETY: the function contract guarantees the mapped xAPIC page;
+            // both ICR offsets are aligned and lie within its 4 KiB window.
+            unsafe {
+                if !wait_for_xapic_icr_idle(low_register) {
+                    return Err(IpiSendError::DeliveryTimeout);
+                }
+                // Order page-table and mailbox writes before notifying a target.
+                asm!("mfence", options(nostack, preserves_flags));
+                core::ptr::write_volatile(high_register, high);
+                core::ptr::write_volatile(low_register, low);
+                if !wait_for_xapic_icr_idle(low_register) {
+                    return Err(IpiSendError::DeliveryTimeout);
+                }
+            }
+            Ok(())
+        }
+        LOCAL_APIC_EOI_X2APIC => {
+            let encoded = apic::encode_x2apic_ipi(command).map_err(IpiSendError::InvalidCommand)?;
+            // x2APIC WRMSR has relaxed ordering, so make prior shared-memory
+            // updates visible before the target is interrupted.
+            unsafe { asm!("mfence", options(nostack, preserves_flags)) };
+            write_msr(X2APIC_ICR_MSR, encoded);
+            Ok(())
+        }
+        _ => Err(IpiSendError::LocalApicUnavailable),
+    }
+}
+
+unsafe fn wait_for_xapic_icr_idle(low_register: *const u32) -> bool {
+    for _ in 0..MAX_XAPIC_IPI_POLLS {
+        // SAFETY: caller guarantees this is the aligned ICR-low MMIO register
+        // of the live, mapped xAPIC page.
+        let value = unsafe { core::ptr::read_volatile(low_register) };
+        if value & apic::APIC_ICR_DELIVERY_STATUS == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
 }
 
 /// Mask every external interrupt input on an I/O APIC.
