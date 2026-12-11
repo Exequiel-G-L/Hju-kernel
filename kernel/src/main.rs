@@ -6,7 +6,8 @@ use core::{
     panic::PanicInfo,
 };
 use egl_format::{
-    BOOT_INFO_HAS_ACPI_RSDP, BOOT_INFO_HAS_MEMORY_MAP, BOOT_INFO_SIZE, BOOT_INFO_VERSION, BootInfo,
+    BOOT_INFO_HAS_ACPI_RSDP, BOOT_INFO_HAS_AP_TRAMPOLINE, BOOT_INFO_HAS_MEMORY_MAP, BOOT_INFO_SIZE,
+    BOOT_INFO_VERSION, BootInfo,
 };
 use egl_kernel::{
     acpi, apic, heap, memory,
@@ -243,6 +244,26 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
             serial::write(b"boot error: invalid UEFI memory map\r\n");
             halt();
         }
+    }
+    let has_ap_trampoline = info.flags & BOOT_INFO_HAS_AP_TRAMPOLINE != 0;
+    if has_ap_trampoline != (info.ap_trampoline_address != 0) {
+        serial::write(b"boot error: inconsistent AP trampoline handoff\r\n");
+        halt();
+    }
+    if has_ap_trampoline {
+        let address = info.ap_trampoline_address;
+        if !(0x1000..=0x000F_F000).contains(&address)
+            || !address.is_multiple_of(PAGE_SIZE)
+            || !matches!(memory::is_loader_data_page(info, address), Ok(true))
+        {
+            serial::write(b"boot error: invalid low-memory AP trampoline reservation\r\n");
+            halt();
+        }
+        serial::write(b"SMP: AP trampoline page reserved at 0x");
+        serial::write_hex(address);
+        serial::write(b"; AP startup remains disabled\r\n");
+    } else {
+        serial::write(b"SMP: low-memory AP trampoline unavailable; using BSP only\r\n");
     }
     let physical_bits = match boot_paging::physical_address_bits() {
         Ok(bits) => bits,

@@ -14,6 +14,7 @@ const UEFI_CONVENTIONAL_MEMORY: u32 = 7;
 const UEFI_ACPI_RECLAIM_MEMORY: u32 = 9;
 const UEFI_ACPI_NVS_MEMORY: u32 = 10;
 const UEFI_MEMORY_MAPPED_IO: u32 = 11;
+const UEFI_LOADER_DATA_MEMORY: u32 = 2;
 const UEFI_MEMORY_UC: u64 = 1 << 0;
 const UEFI_MEMORY_WC: u64 = 1 << 1;
 const UEFI_MEMORY_WT: u64 = 1 << 2;
@@ -240,6 +241,44 @@ pub fn range_is_acpi_memory(info: &BootInfo, address: u64, size: u64) -> Result<
         cursor = covered_end;
     }
     Ok(true)
+}
+
+/// Verify that one page is fully covered by UEFI LoaderData and does not
+/// overlap a descriptor of another memory type.
+pub fn is_loader_data_page(info: &BootInfo, address: u64) -> Result<bool, MapError> {
+    if address == 0 {
+        return Ok(false);
+    }
+    if !address.is_multiple_of(FRAME_SIZE) {
+        return Err(MapError::InvalidAddress);
+    }
+    let end = address.checked_add(FRAME_SIZE).ok_or(MapError::Overflow)?;
+    let (map_address, stride, count) = validated_map(info)?;
+    let mut loader_data_covers_page = false;
+    for index in 0..count {
+        let descriptor = read_descriptor(map_address, stride, index)?;
+        let descriptor_size = descriptor
+            .pages
+            .checked_mul(FRAME_SIZE)
+            .ok_or(MapError::Overflow)?;
+        let descriptor_end = descriptor
+            .physical_start
+            .checked_add(descriptor_size)
+            .ok_or(MapError::Overflow)?;
+        if descriptor.kind != UEFI_LOADER_DATA_MEMORY
+            && address < descriptor_end
+            && descriptor.physical_start < end
+        {
+            return Ok(false);
+        }
+        if descriptor.kind == UEFI_LOADER_DATA_MEMORY
+            && descriptor.physical_start <= address
+            && descriptor_end >= end
+        {
+            loader_data_covers_page = true;
+        }
+    }
+    Ok(loader_data_covers_page)
 }
 
 /// Check whether a physical byte range overlaps memory that the allocator may
@@ -614,6 +653,7 @@ mod tests {
             frame_bitmap_bytes: 4096,
             frame_count: 16,
             acpi_rsdp_address: 0,
+            ap_trampoline_address: 0,
             flags: BOOT_INFO_HAS_MEMORY_MAP | BOOT_INFO_HAS_FRAME_BITMAP,
         }
     }
@@ -859,6 +899,37 @@ mod tests {
         assert_eq!(range_is_acpi_memory(&info, 0x1800, 0x100), Ok(true));
         assert_eq!(range_is_acpi_memory(&info, 0x4fff, 2), Ok(false));
         assert_eq!(range_is_acpi_memory(&info, 0, 1), Ok(false));
+    }
+
+    #[test]
+    fn recognizes_loader_data_reserved_for_the_ap_trampoline() {
+        let descriptor = TestDescriptor {
+            kind: UEFI_LOADER_DATA_MEMORY,
+            _padding: 0,
+            physical_start: 0x1000,
+            virtual_start: 0,
+            pages: 2,
+            attributes: 0,
+        };
+        let info = boot_info(&descriptor, 0x8000);
+        assert_eq!(is_loader_data_page(&info, 0x1000), Ok(true));
+        assert_eq!(is_loader_data_page(&info, 0x2000), Ok(true));
+        assert_eq!(is_loader_data_page(&info, 0x3000), Ok(false));
+
+        let overlapping = [
+            descriptor,
+            TestDescriptor {
+                kind: UEFI_CONVENTIONAL_MEMORY,
+                _padding: 0,
+                physical_start: 0x1000,
+                virtual_start: 0,
+                pages: 1,
+                attributes: 0,
+            },
+        ];
+        let mut overlapping_info = boot_info(&overlapping[0], 0x8000);
+        overlapping_info.memory_map_size = core::mem::size_of_val(&overlapping) as u64;
+        assert_eq!(is_loader_data_page(&overlapping_info, 0x1000), Ok(false));
     }
 
     #[test]

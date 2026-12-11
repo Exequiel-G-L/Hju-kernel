@@ -23,15 +23,17 @@ pub struct BootInfo {
     pub frame_bitmap_bytes: u64,
     pub frame_count: u64,
     pub acpi_rsdp_address: u64,
+    pub ap_trampoline_address: u64,
     pub flags: u32,
 }
 
-pub const BOOT_INFO_VERSION: u32 = 2;
+pub const BOOT_INFO_VERSION: u32 = 3;
 pub const BOOT_INFO_SIZE: u32 = core::mem::size_of::<BootInfo>() as u32;
 pub const BOOT_INFO_HAS_FRAMEBUFFER: u32 = 1;
 pub const BOOT_INFO_HAS_MEMORY_MAP: u32 = 2;
 pub const BOOT_INFO_HAS_FRAME_BITMAP: u32 = 4;
 pub const BOOT_INFO_HAS_ACPI_RSDP: u32 = 8;
+pub const BOOT_INFO_HAS_AP_TRAMPOLINE: u32 = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EglHeader {

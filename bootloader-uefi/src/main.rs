@@ -5,8 +5,9 @@ extern crate alloc;
 
 use core::mem::ManuallyDrop;
 use egl_format::{
-    BOOT_INFO_HAS_ACPI_RSDP, BOOT_INFO_HAS_FRAME_BITMAP, BOOT_INFO_HAS_FRAMEBUFFER,
-    BOOT_INFO_HAS_MEMORY_MAP, BOOT_INFO_SIZE, BOOT_INFO_VERSION, BootInfo, EglHeader, HEADER_SIZE,
+    BOOT_INFO_HAS_ACPI_RSDP, BOOT_INFO_HAS_AP_TRAMPOLINE, BOOT_INFO_HAS_FRAME_BITMAP,
+    BOOT_INFO_HAS_FRAMEBUFFER, BOOT_INFO_HAS_MEMORY_MAP, BOOT_INFO_SIZE, BOOT_INFO_VERSION,
+    BootInfo, EglHeader, HEADER_SIZE,
 };
 use uefi::table::cfg::{ACPI_GUID, ACPI2_GUID};
 use uefi::{CStr16, entry, fs::FileSystem, mem::memory_map::MemoryMap, prelude::*};
@@ -45,12 +46,17 @@ fn main() -> Status {
         Ok(bitmap) => bitmap,
         Err(status) => return fail(status, "No se pudo reservar el bitmap de memoria física"),
     };
+    let ap_trampoline_address = low_level::allocate_ap_trampoline_page();
 
     let mut boot_info = boot_info_before_exit();
     boot_info.frame_bitmap_address = frame_bitmap.address;
     boot_info.frame_bitmap_bytes = frame_bitmap.bytes;
     boot_info.frame_count = frame_bitmap.frame_count;
     boot_info.flags |= BOOT_INFO_HAS_FRAME_BITMAP;
+    if let Some(address) = ap_trampoline_address {
+        boot_info.ap_trampoline_address = address;
+        boot_info.flags |= BOOT_INFO_HAS_AP_TRAMPOLINE;
+    }
     uefi::println!("HJÚ OS: kernel validado; cerrando servicios UEFI...");
 
     // SAFETY: ExitBootServices se hace una sola vez tras completar el acceso a
@@ -106,6 +112,7 @@ fn boot_info_before_exit() -> BootInfo {
         frame_bitmap_bytes: 0,
         frame_count: 0,
         acpi_rsdp_address: 0,
+        ap_trampoline_address: 0,
         flags: 0,
     };
     if let Some(framebuffer) = low_level::framebuffer() {

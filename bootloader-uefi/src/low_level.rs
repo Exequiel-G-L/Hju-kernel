@@ -13,6 +13,8 @@ use uefi::{
 const PAGE_SIZE: usize = 4096;
 pub const KERNEL_LOAD_ADDRESS: usize = 0x20_0000;
 const MAX_KERNEL_IMAGE_SIZE: usize = 128 * 1024 * 1024;
+const AP_TRAMPOLINE_MIN_ADDRESS: u64 = 0x1000;
+const AP_TRAMPOLINE_MAX_ADDRESS: u64 = 0x000F_F000;
 
 const FRAME_SIZE: u64 = 4096;
 const BITMAP_WORD_BITS: u64 = u64::BITS as u64;
@@ -142,6 +144,31 @@ pub fn allocate_frame_bitmap() -> Result<FrameBitmap, Status> {
         bytes: (pages as u64) * FRAME_SIZE,
         frame_count,
     })
+}
+
+/// Reserve one SIPI-addressable LOADER_DATA page for a future AP trampoline.
+/// Firmware may refuse low memory, so this capability is optional and SMP can
+/// remain disabled while the BSP boots normally.
+pub fn allocate_ap_trampoline_page() -> Option<u64> {
+    let page = boot::allocate_pages(
+        AllocateType::MaxAddress(0x000F_FFFF),
+        MemoryType::LOADER_DATA,
+        1,
+    )
+    .ok()?;
+    let address = page.as_ptr().addr() as u64;
+    if !(AP_TRAMPOLINE_MIN_ADDRESS..=AP_TRAMPOLINE_MAX_ADDRESS).contains(&address)
+        || !address.is_multiple_of(FRAME_SIZE)
+    {
+        // SAFETY: this page was just allocated and has not been handed to the
+        // kernel or referenced elsewhere.
+        let _ = unsafe { boot::free_pages(page, 1) };
+        return None;
+    }
+    // SAFETY: the allocator returned one writable page owned by this loader;
+    // clearing it gives the later trampoline copy deterministic storage.
+    unsafe { ptr::write_bytes(page.as_ptr(), 0, PAGE_SIZE) };
+    Some(address)
 }
 
 /// Transfer control to the validated kernel entry.
