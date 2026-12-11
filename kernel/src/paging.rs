@@ -82,6 +82,14 @@ pub fn find_uncacheable_pat_index(pat_msr: u64) -> Option<u8> {
     })
 }
 
+/// Find a PAT entry whose memory type is architectural write-back (type 6).
+pub fn find_write_back_pat_index(pat_msr: u64) -> Option<u8> {
+    (0..8).find_map(|index| {
+        let memory_type = (pat_msr >> (index * 8)) & 0xff;
+        (memory_type == 6).then_some(index as u8)
+    })
+}
+
 impl core::ops::BitOr for PageFlags {
     type Output = Self;
     fn bitor(self, rhs: Self) -> Self::Output {
@@ -420,10 +428,25 @@ impl<M: TableMemory> Mapper<M> {
         physical_address: u64,
         flags: PageFlags,
     ) -> Result<(), MapError> {
+        self.map_4k_with_pat_index(virtual_address, physical_address, flags, 0)
+    }
+
+    /// Create a 4 KiB mapping with an explicit PAT entry. The caller must
+    /// provide the memory type appropriate for the physical range.
+    pub fn map_4k_with_pat_index(
+        &mut self,
+        virtual_address: u64,
+        physical_address: u64,
+        flags: PageFlags,
+        pat_index: u8,
+    ) -> Result<(), MapError> {
         let indices = PageIndices::from_virtual(virtual_address)?;
         self.ensure_not_recursive(indices.pml4)?;
         if virtual_address & (PAGE_SIZE - 1) != 0 || physical_address & (PAGE_SIZE - 1) != 0 {
             return Err(MapError::MisalignedAddress);
+        }
+        if pat_index >= 8 {
+            return Err(MapError::InvalidFlags);
         }
         let address_mask = self.address_mask();
         if physical_address & !address_mask != 0 {
@@ -449,7 +472,7 @@ impl<M: TableMemory> Mapper<M> {
         if unsafe { ptr::read_volatile(slot) } & PRESENT != 0 {
             return Err(MapError::AlreadyMapped);
         }
-        let entry = physical_address | PRESENT | flags.0;
+        let entry = physical_address | PRESENT | flags.0 | encode_pat_bits(pat_index, false);
         compiler_fence(Ordering::Release);
         unsafe { ptr::write_volatile(slot, entry) };
         Ok(())
@@ -463,12 +486,27 @@ impl<M: TableMemory> Mapper<M> {
         physical_address: u64,
         flags: PageFlags,
     ) -> Result<(), MapError> {
+        self.map_2m_with_pat_index(virtual_address, physical_address, flags, 0)
+    }
+
+    /// Create a 2 MiB mapping with an explicit PAT entry. The caller must
+    /// provide the memory type appropriate for the physical range.
+    pub fn map_2m_with_pat_index(
+        &mut self,
+        virtual_address: u64,
+        physical_address: u64,
+        flags: PageFlags,
+        pat_index: u8,
+    ) -> Result<(), MapError> {
         let indices = PageIndices::from_virtual(virtual_address)?;
         self.ensure_not_recursive(indices.pml4)?;
         if !virtual_address.is_multiple_of(HUGE_2M_PAGE_SIZE)
             || !physical_address.is_multiple_of(HUGE_2M_PAGE_SIZE)
         {
             return Err(MapError::MisalignedAddress);
+        }
+        if pat_index >= 8 {
+            return Err(MapError::InvalidFlags);
         }
         let address_mask = self.address_mask();
         if physical_address & !address_mask != 0 {
@@ -498,7 +536,8 @@ impl<M: TableMemory> Mapper<M> {
         if unsafe { ptr::read_volatile(slot) } & PRESENT != 0 {
             return Err(MapError::AlreadyMapped);
         }
-        let entry = physical_address | PRESENT | HUGE_PAGE | flags.0;
+        let entry =
+            physical_address | PRESENT | HUGE_PAGE | flags.0 | encode_pat_bits(pat_index, true);
         compiler_fence(Ordering::Release);
         unsafe { ptr::write_volatile(slot, entry) };
         Ok(())
@@ -513,12 +552,27 @@ impl<M: TableMemory> Mapper<M> {
         physical_address: u64,
         flags: PageFlags,
     ) -> Result<(), MapError> {
+        self.map_1g_with_pat_index(virtual_address, physical_address, flags, 0)
+    }
+
+    /// Create a 1 GiB mapping with an explicit PAT entry. The CPU must
+    /// advertise PDPE1GB and the caller must select a suitable memory type.
+    pub fn map_1g_with_pat_index(
+        &mut self,
+        virtual_address: u64,
+        physical_address: u64,
+        flags: PageFlags,
+        pat_index: u8,
+    ) -> Result<(), MapError> {
         let indices = PageIndices::from_virtual(virtual_address)?;
         self.ensure_not_recursive(indices.pml4)?;
         if !virtual_address.is_multiple_of(HUGE_1G_PAGE_SIZE)
             || !physical_address.is_multiple_of(HUGE_1G_PAGE_SIZE)
         {
             return Err(MapError::MisalignedAddress);
+        }
+        if pat_index >= 8 {
+            return Err(MapError::InvalidFlags);
         }
         let address_mask = self.address_mask();
         if physical_address & !address_mask != 0 {
@@ -556,7 +610,8 @@ impl<M: TableMemory> Mapper<M> {
         if unsafe { ptr::read_volatile(slot) } & PRESENT != 0 {
             return Err(MapError::AlreadyMapped);
         }
-        let entry = physical_address | PRESENT | HUGE_PAGE | flags.0;
+        let entry =
+            physical_address | PRESENT | HUGE_PAGE | flags.0 | encode_pat_bits(pat_index, true);
         compiler_fence(Ordering::Release);
         unsafe { ptr::write_volatile(slot, entry) };
         Ok(())
@@ -1183,6 +1238,20 @@ fn pat_index(entry: u64, large_page: bool) -> u8 {
         | (((entry & pat_bit != 0) as u8) << 2)
 }
 
+fn encode_pat_bits(index: u8, large_page: bool) -> u64 {
+    (if index & 1 != 0 { WRITE_THROUGH } else { 0 })
+        | (if index & 2 != 0 { CACHE_DISABLE } else { 0 })
+        | if index & 4 != 0 {
+            if large_page {
+                PAT_LARGE_PAGE
+            } else {
+                HUGE_PAGE
+            }
+        } else {
+            0
+        }
+}
+
 fn effective_leaf_flags(entry: u64, writable: bool, user: bool, no_execute: bool) -> PageFlags {
     let mut flags = entry & LEAF_FLAGS & !PERMISSION_FLAGS;
     if writable {
@@ -1383,6 +1452,42 @@ mod tests {
     }
 
     #[test]
+    fn page_sizes_accept_explicit_pat_indices() {
+        let mut small = mapper(true);
+        small
+            .map_4k_with_pat_index(0x1000, 0x3000, PageFlags::KERNEL_READ_WRITE, 6)
+            .unwrap();
+        assert_eq!(small.translate(0x1000).unwrap().pat_index, 6);
+        assert_eq!(
+            small.map_4k_with_pat_index(0x2000, 0x4000, PageFlags::KERNEL_READ_WRITE, 8),
+            Err(MapError::InvalidFlags)
+        );
+
+        let mut medium = mapper(true);
+        medium
+            .map_2m_with_pat_index(
+                HUGE_2M_PAGE_SIZE,
+                2 * HUGE_2M_PAGE_SIZE,
+                PageFlags::KERNEL_READ_WRITE,
+                5,
+            )
+            .unwrap();
+        assert_eq!(medium.translate(HUGE_2M_PAGE_SIZE).unwrap().pat_index, 5);
+
+        let mut large = mapper(true);
+        large.one_gib_pages = true;
+        large
+            .map_1g_with_pat_index(
+                HUGE_1G_PAGE_SIZE,
+                2 * HUGE_1G_PAGE_SIZE,
+                PageFlags::KERNEL_READ_WRITE,
+                3,
+            )
+            .unwrap();
+        assert_eq!(large.translate(HUGE_1G_PAGE_SIZE).unwrap().pat_index, 3);
+    }
+
+    #[test]
     fn one_gib_mappings_validate_alignment_and_cpu_support() {
         let mut mapper = mapper(true);
         mapper.one_gib_pages = false;
@@ -1559,6 +1664,14 @@ mod tests {
         const DEFAULT_PAT: u64 = 0x0007_0406_0007_0406;
         assert_eq!(find_uncacheable_pat_index(DEFAULT_PAT), Some(3));
         assert_eq!(find_uncacheable_pat_index(u64::MAX), None);
+    }
+
+    #[test]
+    fn finds_a_write_back_pat_entry_without_assuming_its_index() {
+        const DEFAULT_PAT: u64 = 0x0007_0406_0007_0406;
+        assert_eq!(find_write_back_pat_index(DEFAULT_PAT), Some(0));
+        assert_eq!(find_write_back_pat_index(u64::MAX), None);
+        assert_eq!(find_write_back_pat_index(0x0607_0707_0707_0707), Some(7));
     }
 
     #[test]

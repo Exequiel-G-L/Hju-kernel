@@ -151,9 +151,21 @@ pub fn map_4k(
     physical_address: u64,
     flags: PageFlags,
 ) -> Result<(), MapError> {
+    map_4k_with_pat_index(virtual_address, physical_address, flags, 0)
+}
+
+/// Map one 4 KiB page with the selected PAT entry and invalidate the local TLB.
+/// The caller is responsible for selecting the memory type appropriate for
+/// the physical region. SMP use requires TLB shootdown on every CPU.
+pub fn map_4k_with_pat_index(
+    virtual_address: u64,
+    physical_address: u64,
+    flags: PageFlags,
+    pat_index: u8,
+) -> Result<(), MapError> {
     let mut active = ACTIVE_MAPPER.lock_irqsave();
     let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
-    mapper.map_4k(virtual_address, physical_address, flags)?;
+    mapper.map_4k_with_pat_index(virtual_address, physical_address, flags, pat_index)?;
     // SAFETY: executing in ring 0; the mapper validated this canonical address,
     // and its lock serializes local edits. Interrupts remain disabled at boot.
     unsafe { egl_kernel::paging::invalidate_page(virtual_address) }
@@ -166,9 +178,21 @@ pub fn map_2m(
     physical_address: u64,
     flags: PageFlags,
 ) -> Result<(), MapError> {
+    map_2m_with_pat_index(virtual_address, physical_address, flags, 0)
+}
+
+/// Map one 2 MiB page with the selected PAT entry and invalidate the local TLB.
+/// The caller is responsible for selecting the memory type appropriate for
+/// the physical region. SMP use requires TLB shootdown on every CPU.
+pub fn map_2m_with_pat_index(
+    virtual_address: u64,
+    physical_address: u64,
+    flags: PageFlags,
+    pat_index: u8,
+) -> Result<(), MapError> {
     let mut active = ACTIVE_MAPPER.lock_irqsave();
     let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
-    mapper.map_2m(virtual_address, physical_address, flags)?;
+    mapper.map_2m_with_pat_index(virtual_address, physical_address, flags, pat_index)?;
     // SAFETY: the mapper validated this address and this CPU runs at ring 0.
     unsafe { egl_kernel::paging::invalidate_page(virtual_address) }
 }
@@ -181,9 +205,21 @@ pub fn map_1g(
     physical_address: u64,
     flags: PageFlags,
 ) -> Result<(), MapError> {
+    map_1g_with_pat_index(virtual_address, physical_address, flags, 0)
+}
+
+/// Map one 1 GiB page with an explicit PAT entry and invalidate the local TLB.
+/// PDPE1GB must be supported; the caller is responsible for choosing the
+/// appropriate memory type. SMP use requires TLB shootdown on every CPU.
+pub fn map_1g_with_pat_index(
+    virtual_address: u64,
+    physical_address: u64,
+    flags: PageFlags,
+    pat_index: u8,
+) -> Result<(), MapError> {
     let mut active = ACTIVE_MAPPER.lock_irqsave();
     let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
-    mapper.map_1g(virtual_address, physical_address, flags)?;
+    mapper.map_1g_with_pat_index(virtual_address, physical_address, flags, pat_index)?;
     // SAFETY: the mapper validated this address and this CPU runs at ring 0.
     unsafe { egl_kernel::paging::invalidate_page(virtual_address) }
 }
@@ -317,6 +353,15 @@ pub fn physical_address_bits() -> Result<u8, MapError> {
 
 /// Return a PAT index that selects uncached memory on this CPU.
 pub fn uncacheable_pat_index() -> Result<u8, MapError> {
+    egl_kernel::paging::find_uncacheable_pat_index(pat_msr()?).ok_or(MapError::UnsupportedCacheType)
+}
+
+/// Return a PAT index that selects write-back memory on this CPU.
+pub fn write_back_pat_index() -> Result<u8, MapError> {
+    egl_kernel::paging::find_write_back_pat_index(pat_msr()?).ok_or(MapError::UnsupportedCacheType)
+}
+
+fn pat_msr() -> Result<u64, MapError> {
     const CPUID_PAT: u32 = 1 << 16;
     const IA32_PAT_MSR: u32 = 0x277;
     if __cpuid(1).edx & CPUID_PAT == 0 {
@@ -334,8 +379,7 @@ pub fn uncacheable_pat_index() -> Result<u8, MapError> {
             options(nomem, nostack)
         );
     }
-    let pat = (u64::from(high) << 32) | u64::from(low);
-    egl_kernel::paging::find_uncacheable_pat_index(pat).ok_or(MapError::UnsupportedCacheType)
+    Ok((u64::from(high) << 32) | u64::from(low))
 }
 
 pub fn table_pool_address() -> u64 {
