@@ -1,8 +1,13 @@
 //! Atomic CPU inventory and startup state shared by the bootstrap processor
 //! and future application-processor startup code.
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use crate::{paging, sync::SpinMutex};
 
 pub const MAX_CPUS: usize = 256;
+/// Reserved Local APIC vector for synchronous page-translation shootdowns.
+pub const TLB_SHOOTDOWN_VECTOR: u8 = 0xf0;
+const TLB_ACK_WORDS: usize = MAX_CPUS / u64::BITS as usize;
 const SLOT_UNUSED: u8 = u8::MAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,6 +29,7 @@ pub enum CpuRegistryError {
     InvalidIndex,
     WrongProcessor,
     InvalidTransition,
+    OnlineSnapshotTooSmall,
 }
 
 struct CpuSlot {
@@ -48,6 +54,12 @@ pub struct CpuRegistry {
     count: AtomicUsize,
     initialized: AtomicBool,
     initializing: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OnlineCpu {
+    pub index: usize,
+    pub apic_id: u32,
 }
 
 impl CpuRegistry {
@@ -136,7 +148,9 @@ impl CpuRegistry {
         Ok(slot.apic_id.load(Ordering::Acquire))
     }
 
-    /// Mark an AP online only after it reports the APIC ID assigned by MADT.
+    /// Mark an AP online only after it reports the MADT APIC ID, installs its
+    /// per-CPU interrupt state, and synchronizes its active root with all
+    /// kernel page-table changes made before this transition.
     pub fn mark_online(&self, index: usize, observed_apic_id: u32) -> Result<(), CpuRegistryError> {
         let slot = self.slot(index)?;
         if slot.apic_id.load(Ordering::Acquire) != observed_apic_id {
@@ -170,6 +184,27 @@ impl CpuRegistry {
         (0..self.cpu_count())
             .filter(|&index| self.state(index) == Some(CpuState::Online))
             .count()
+    }
+
+    /// Take a bounded snapshot of CPUs that are online at each slot's acquire
+    /// load. Newly online CPUs must flush or synchronize their address-space
+    /// state before their transition, so excluding a concurrent transition is
+    /// safe for a shootdown already in flight.
+    pub fn online_snapshot(&self, output: &mut [OnlineCpu]) -> Result<usize, CpuRegistryError> {
+        let mut written = 0;
+        for index in 0..self.cpu_count() {
+            if self.state(index) == Some(CpuState::Online) {
+                if written == output.len() {
+                    return Err(CpuRegistryError::OnlineSnapshotTooSmall);
+                }
+                output[written] = OnlineCpu {
+                    index,
+                    apic_id: self.slots[index].apic_id.load(Ordering::Relaxed),
+                };
+                written += 1;
+            }
+        }
+        Ok(written)
     }
 
     fn slot(&self, index: usize) -> Result<&CpuSlot, CpuRegistryError> {
@@ -218,9 +253,230 @@ fn decode_state(value: u8) -> Option<CpuState> {
 
 pub static CPU_REGISTRY: CpuRegistry = CpuRegistry::new();
 
+/// One page-table invalidation that must be applied to every online CPU using
+/// the shared kernel root before the caller can reuse an unmapped frame.
+pub struct TlbShootdown {
+    mailboxes: [TlbMailbox; MAX_CPUS],
+    pending_acknowledgements: [AtomicU64; TLB_ACK_WORDS],
+    next_generation: AtomicU64,
+    poisoned: AtomicBool,
+    serialize: SpinMutex<()>,
+    spin_limit: usize,
+}
+
+struct TlbMailbox {
+    address: AtomicU64,
+    requested_generation: AtomicU64,
+    acknowledged_generation: AtomicU64,
+}
+
+impl TlbMailbox {
+    const fn new() -> Self {
+        Self {
+            address: AtomicU64::new(0),
+            requested_generation: AtomicU64::new(0),
+            acknowledged_generation: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TlbShootdownError {
+    InvalidAddress,
+    InvalidCpuIndex,
+    SelfTarget,
+    DuplicateTarget,
+    MailboxBusy,
+    GenerationExhausted,
+    TransportFailed,
+    AcknowledgementTimeout,
+    Poisoned,
+}
+
+pub const TLB_SHOOTDOWN_MAX_SPINS: usize = 10_000_000;
+
+impl TlbShootdown {
+    pub const fn new() -> Self {
+        Self {
+            mailboxes: [const { TlbMailbox::new() }; MAX_CPUS],
+            pending_acknowledgements: [const { AtomicU64::new(0) }; TLB_ACK_WORDS],
+            next_generation: AtomicU64::new(0),
+            poisoned: AtomicBool::new(false),
+            serialize: SpinMutex::new(()),
+            spin_limit: TLB_SHOOTDOWN_MAX_SPINS,
+        }
+    }
+
+    #[cfg(test)]
+    const fn with_spin_limit(spin_limit: usize) -> Self {
+        Self {
+            mailboxes: [const { TlbMailbox::new() }; MAX_CPUS],
+            pending_acknowledgements: [const { AtomicU64::new(0) }; TLB_ACK_WORDS],
+            next_generation: AtomicU64::new(0),
+            poisoned: AtomicBool::new(false),
+            serialize: SpinMutex::new(()),
+            spin_limit,
+        }
+    }
+
+    /// Invalidate one address on this CPU and every listed online target.
+    /// `send_ipi` must deliver the dedicated TLB vector to the given APIC ID;
+    /// the target's handler calls `handle_ipi` to invalidate and acknowledge.
+    ///
+    /// On any error, the caller must not reuse a frame whose mapping was
+    /// removed. If delivery or acknowledgement fails after publication, the
+    /// coordinator is permanently poisoned because a target may retain a stale
+    /// translation.
+    pub fn invalidate_page<F, L>(
+        &self,
+        self_index: usize,
+        targets: &[OnlineCpu],
+        address: u64,
+        mut send_ipi: F,
+        invalidate_local: L,
+    ) -> Result<(), TlbShootdownError>
+    where
+        F: FnMut(u32) -> bool,
+        L: FnOnce(u64),
+    {
+        let _guard = self.serialize.lock_irqsave();
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(TlbShootdownError::Poisoned);
+        }
+        if self_index >= MAX_CPUS {
+            return Err(TlbShootdownError::InvalidCpuIndex);
+        }
+        if !paging::is_canonical_48(address) {
+            return Err(TlbShootdownError::InvalidAddress);
+        }
+
+        for (position, target) in targets.iter().enumerate() {
+            if target.index >= MAX_CPUS {
+                return Err(TlbShootdownError::InvalidCpuIndex);
+            }
+            if target.index == self_index {
+                return Err(TlbShootdownError::SelfTarget);
+            }
+            if targets[..position].iter().any(|previous| {
+                previous.index == target.index || previous.apic_id == target.apic_id
+            }) {
+                return Err(TlbShootdownError::DuplicateTarget);
+            }
+            let mailbox = &self.mailboxes[target.index];
+            if mailbox.requested_generation.load(Ordering::Acquire)
+                != mailbox.acknowledged_generation.load(Ordering::Acquire)
+            {
+                return Err(TlbShootdownError::MailboxBusy);
+            }
+        }
+
+        let previous = self
+            .next_generation
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| TlbShootdownError::GenerationExhausted)?;
+        let generation = previous + 1;
+
+        let mut pending = [0u64; TLB_ACK_WORDS];
+        for target in targets {
+            pending[target.index / u64::BITS as usize] |=
+                1u64 << (target.index % u64::BITS as usize);
+        }
+        for (word, mask) in self.pending_acknowledgements.iter().zip(pending) {
+            word.store(mask, Ordering::Relaxed);
+        }
+
+        for target in targets {
+            let mailbox = &self.mailboxes[target.index];
+            mailbox.address.store(address, Ordering::Relaxed);
+            mailbox
+                .requested_generation
+                .store(generation, Ordering::Release);
+        }
+
+        invalidate_local(address);
+
+        for target in targets {
+            if !send_ipi(target.apic_id) {
+                self.poisoned.store(true, Ordering::Release);
+                return Err(TlbShootdownError::TransportFailed);
+            }
+        }
+
+        if targets.is_empty() {
+            return Ok(());
+        }
+
+        for _ in 0..self.spin_limit {
+            if self
+                .pending_acknowledgements
+                .iter()
+                .all(|word| word.load(Ordering::Acquire) == 0)
+            {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+
+        self.poisoned.store(true, Ordering::Release);
+        Err(TlbShootdownError::AcknowledgementTimeout)
+    }
+
+    /// Handle one TLB IPI on the indexed CPU. Returns `false` for a duplicate
+    /// or stale interrupt that has no pending request.
+    pub fn handle_ipi<F>(
+        &self,
+        cpu_index: usize,
+        mut invalidate_local: F,
+    ) -> Result<bool, TlbShootdownError>
+    where
+        F: FnMut(u64),
+    {
+        let mailbox = self
+            .mailboxes
+            .get(cpu_index)
+            .ok_or(TlbShootdownError::InvalidCpuIndex)?;
+        let generation = mailbox.requested_generation.load(Ordering::Acquire);
+        let acknowledged = mailbox.acknowledged_generation.load(Ordering::Relaxed);
+        if generation == acknowledged {
+            return Ok(false);
+        }
+        let address = mailbox.address.load(Ordering::Relaxed);
+        if !paging::is_canonical_48(address) {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(TlbShootdownError::InvalidAddress);
+        }
+        invalidate_local(address);
+        mailbox
+            .acknowledged_generation
+            .store(generation, Ordering::Release);
+        self.pending_acknowledgements[cpu_index / u64::BITS as usize].fetch_and(
+            !(1u64 << (cpu_index % u64::BITS as usize)),
+            Ordering::Release,
+        );
+        Ok(true)
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+}
+
+impl Default for TlbShootdown {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub static TLB_SHOOTDOWN: TlbShootdown = TlbShootdown::new();
+
 #[cfg(test)]
 mod tests {
-    use super::{CpuRegistry, CpuRegistryError, CpuState, MAX_CPUS};
+    use super::{
+        CpuRegistry, CpuRegistryError, CpuState, MAX_CPUS, OnlineCpu, TlbShootdown,
+        TlbShootdownError,
+    };
 
     #[test]
     fn publishes_inventory_and_tracks_ap_startup_transitions() {
@@ -289,5 +545,141 @@ mod tests {
             registry.begin_startup(2),
             Err(CpuRegistryError::InvalidIndex)
         );
+    }
+
+    #[test]
+    fn online_snapshot_contains_only_cpus_that_completed_startup() {
+        let registry = CpuRegistry::new();
+        registry.initialize(&[4, 9], 4).unwrap();
+        let mut snapshot = [OnlineCpu {
+            index: usize::MAX,
+            apic_id: u32::MAX,
+        }; 2];
+
+        assert_eq!(registry.online_snapshot(&mut snapshot), Ok(1));
+        assert_eq!(
+            snapshot[0],
+            OnlineCpu {
+                index: 0,
+                apic_id: 4
+            }
+        );
+        assert_eq!(registry.begin_startup(1), Ok(9));
+        assert_eq!(registry.online_snapshot(&mut snapshot), Ok(1));
+        assert_eq!(registry.mark_online(1, 9), Ok(()));
+        assert_eq!(registry.online_snapshot(&mut snapshot), Ok(2));
+        assert_eq!(
+            snapshot[1],
+            OnlineCpu {
+                index: 1,
+                apic_id: 9
+            }
+        );
+        assert_eq!(
+            registry.online_snapshot(&mut snapshot[..1]),
+            Err(CpuRegistryError::OnlineSnapshotTooSmall)
+        );
+    }
+
+    #[test]
+    fn tlb_shootdown_invalidates_local_and_remote_cpus_before_returning() {
+        let shootdown = TlbShootdown::new();
+        let targets = [
+            OnlineCpu {
+                index: 1,
+                apic_id: 0x23,
+            },
+            OnlineCpu {
+                index: 7,
+                apic_id: 0x42,
+            },
+        ];
+        let address = 0xffff_8000_1234_5000;
+        let mut local_invalidations = std::vec::Vec::new();
+        let mut remote_invalidations = std::vec::Vec::new();
+        let mut sent_to = std::vec::Vec::new();
+
+        let result = shootdown.invalidate_page(
+            0,
+            &targets,
+            address,
+            |apic_id| {
+                sent_to.push(apic_id);
+                let target = targets
+                    .iter()
+                    .find(|target| target.apic_id == apic_id)
+                    .unwrap();
+                shootdown
+                    .handle_ipi(target.index, |invalidated| {
+                        remote_invalidations.push((target.index, invalidated));
+                    })
+                    .unwrap()
+            },
+            |invalidated| local_invalidations.push(invalidated),
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(local_invalidations, [address]);
+        assert_eq!(remote_invalidations, [(1, address), (7, address)]);
+        assert_eq!(sent_to, [0x23, 0x42]);
+        assert!(!shootdown.is_poisoned());
+        assert_eq!(
+            shootdown.handle_ipi(1, |_| panic!("duplicate IPI must not invalidate")),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn shootdown_rejects_bad_targets_and_poison_on_missing_acknowledgement() {
+        let shootdown = TlbShootdown::new();
+        let duplicate_targets = [
+            OnlineCpu {
+                index: 1,
+                apic_id: 9,
+            },
+            OnlineCpu {
+                index: 2,
+                apic_id: 9,
+            },
+        ];
+        assert_eq!(
+            shootdown.invalidate_page(
+                0,
+                &duplicate_targets,
+                0xffff_8000_1000_0000,
+                |_| true,
+                |_| {}
+            ),
+            Err(TlbShootdownError::DuplicateTarget)
+        );
+
+        let no_ack = TlbShootdown::with_spin_limit(0);
+        let target = [OnlineCpu {
+            index: 1,
+            apic_id: 4,
+        }];
+        assert_eq!(
+            no_ack.invalidate_page(0, &target, 0xffff_8000_1000_0000, |_| true, |_| {}),
+            Err(TlbShootdownError::AcknowledgementTimeout)
+        );
+        assert!(no_ack.is_poisoned());
+        assert_eq!(
+            no_ack.invalidate_page(0, &[], 0xffff_8000_1000_0000, |_| true, |_| {}),
+            Err(TlbShootdownError::Poisoned)
+        );
+    }
+
+    #[test]
+    fn shootdown_transport_failure_poison_prevents_unsafe_reuse() {
+        let shootdown = TlbShootdown::new();
+        let target = [OnlineCpu {
+            index: 1,
+            apic_id: 4,
+        }];
+        assert_eq!(
+            shootdown.invalidate_page(0, &target, 0xffff_8000_1000_0000, |_| false, |_| {}),
+            Err(TlbShootdownError::TransportFailed)
+        );
+        assert!(shootdown.is_poisoned());
     }
 }
