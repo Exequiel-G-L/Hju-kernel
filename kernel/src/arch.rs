@@ -2,7 +2,7 @@
 use core::{
     arch::{asm, global_asm, x86_64::__cpuid},
     mem::size_of,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 use egl_kernel::apic::{
     self, ApicCapabilities, ApicError, ApicInitError, ApicState, ApicVersion, LocalApicRegisters,
@@ -94,6 +94,64 @@ global_asm!(
     "HJU_EXCEPTION 31, 0",
     ".global hju_spurious_interrupt",
     "hju_spurious_interrupt:",
+    "iretq",
+    ".macro HJU_IRQ vector",
+    ".global hju_irq_\\vector",
+    "hju_irq_\\vector:",
+    "push 0",
+    "mov byte ptr [rsp], \\vector",
+    "jmp hju_interrupt_common",
+    ".endm",
+    ".irp vector, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254",
+    "HJU_IRQ \\vector",
+    ".endr",
+    ".p2align 3",
+    ".global hju_irq_stub_table",
+    "hju_irq_stub_table:",
+    ".irp vector, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254",
+    ".quad hju_irq_\\vector",
+    ".endr",
+    "hju_interrupt_common:",
+    "push rax",
+    "push rbx",
+    "push rcx",
+    "push rdx",
+    "push rbp",
+    "push rsi",
+    "push rdi",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push r11",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov r12, rsp",
+    "and rsp, -16",
+    "sub rsp, 512",
+    "fxsave64 [rsp]",
+    "mov rdi, qword ptr [r12 + 120]",
+    "cld",
+    "call hju_interrupt_dispatch",
+    "fxrstor64 [rsp]",
+    "mov rsp, r12",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdi",
+    "pop rsi",
+    "pop rbp",
+    "pop rdx",
+    "pop rcx",
+    "pop rbx",
+    "pop rax",
+    "add rsp, 8",
     "iretq",
     ".global hju_exception_unknown",
     "hju_exception_unknown:",
@@ -268,11 +326,18 @@ static mut RING0_STACK: CpuStack = CpuStack([0; STACK_SIZE]);
 static mut DOUBLE_FAULT_STACK: CpuStack = CpuStack([0; STACK_SIZE]);
 static mut NMI_STACK: CpuStack = CpuStack([0; STACK_SIZE]);
 static mut PAGE_FAULT_STACK: CpuStack = CpuStack([0; STACK_SIZE]);
+static mut IRQ_STACK: CpuStack = CpuStack([0; STACK_SIZE]);
 static NX_ENABLED: AtomicBool = AtomicBool::new(false);
+static LOCAL_APIC_EOI_MODE: AtomicU8 = AtomicU8::new(0);
+static LOCAL_APIC_EOI_BASE: AtomicU64 = AtomicU64::new(0);
+static INTERRUPT_COUNTS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+const LOCAL_APIC_EOI_XAPIC: u8 = 1;
+const LOCAL_APIC_EOI_X2APIC: u8 = 2;
 
 unsafe extern "C" {
     fn hju_exception_unknown() -> !;
     fn hju_spurious_interrupt();
+    static hju_irq_stub_table: [usize; 223];
     fn hju_exception_0() -> !;
     fn hju_exception_1() -> !;
     fn hju_exception_2() -> !;
@@ -307,9 +372,9 @@ unsafe extern "C" {
     fn hju_exception_31() -> !;
 }
 
-/// Install a private ring-0 GDT and a fail-stop IDT before kernel setup.
-/// All vectors currently halt safely; interrupt sources stay disabled until
-/// individual handlers and controller support are implemented.
+/// Install a private ring-0 GDT and IDT before kernel setup.
+/// Exceptions fail-stop; external vectors count and acknowledge the Local APIC
+/// until device-specific handlers and routing are installed.
 pub fn init() {
     let features = enable_cpu_protections();
     NX_ENABLED.store(features.nx_enabled, Ordering::Release);
@@ -381,20 +446,28 @@ pub fn init() {
     ];
     let unknown_handler = hju_exception_unknown as *const () as usize;
     let spurious_handler = hju_spurious_interrupt as *const () as usize;
+    let irq_handlers = core::ptr::addr_of!(hju_irq_stub_table).cast::<usize>();
     let idt_ptr = core::ptr::addr_of_mut!(IDT).cast::<IdtGate>();
     for vector in 0..256 {
         let handler = if vector == 0xff {
             spurious_handler
-        } else {
+        } else if vector < 32 {
             handlers
                 .get(vector)
                 .map_or(unknown_handler, |entry| *entry as *const () as usize)
+        } else {
+            // SAFETY: vectors 32..=254 index the 223-entry assembly stub table.
+            unsafe { irq_handlers.add(vector - 32).read() }
         };
-        let ist = match vector {
-            2 => 2,  // NMI
-            8 => 1,  // double fault
-            14 => 3, // page fault
-            _ => 0,
+        let ist = if vector >= 32 {
+            4 // hardware interrupts use the dedicated IRQ stack (IST4)
+        } else {
+            match vector {
+                2 => 2,  // NMI
+                8 => 1,  // double fault
+                14 => 3, // page fault
+                _ => 0,
+            }
         };
         let gate = IdtGate::interrupt(handler, selector, ist);
         // SAFETY: each index is within the static 256-entry table; IF remains clear.
@@ -419,6 +492,54 @@ pub fn init() {
 
 pub fn nx_enabled() -> bool {
     NX_ENABLED.load(Ordering::Acquire)
+}
+
+/// Return the number of external interrupt entries observed for a vector.
+pub fn interrupt_count(vector: u8) -> u64 {
+    INTERRUPT_COUNTS[usize::from(vector)].load(Ordering::Relaxed)
+}
+
+pub fn write_interrupt_counts() {
+    let mut reported = false;
+    for vector in 32..=254u8 {
+        let count = interrupt_count(vector);
+        if count != 0 {
+            if !reported {
+                crate::serial::write(b"observed IRQ vectors:\r\n");
+                reported = true;
+            }
+            crate::serial::write(b"vector ");
+            crate::serial::write_u64(u64::from(vector));
+            crate::serial::write(b": ");
+            crate::serial::write_u64(count);
+            crate::serial::write(b"\r\n");
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn hju_interrupt_dispatch(vector: u64) {
+    if !(32..=254).contains(&vector) {
+        return;
+    }
+    INTERRUPT_COUNTS[vector as usize].fetch_add(1, Ordering::Relaxed);
+    local_apic_eoi();
+}
+
+fn local_apic_eoi() {
+    match LOCAL_APIC_EOI_MODE.load(Ordering::Acquire) {
+        LOCAL_APIC_EOI_XAPIC => {
+            let base = LOCAL_APIC_EOI_BASE.load(Ordering::Relaxed);
+            if base != 0 {
+                let register = (base + u64::from(apic::APIC_REG_EOI)) as *mut u32;
+                // SAFETY: the xAPIC UC page was mapped and validated before
+                // publishing this mode; EOI is an aligned write-only register.
+                unsafe { core::ptr::write_volatile(register, 0) };
+            }
+        }
+        LOCAL_APIC_EOI_X2APIC => write_msr(0x80b, 0),
+        _ => {}
+    }
 }
 
 /// Read and validate this processor's Local APIC mode without changing it.
@@ -478,7 +599,10 @@ pub unsafe fn enable_and_initialize_local_apic(
             if !enabled_apic_ids.contains(&registers.apic_id()) {
                 return Err(ApicInitError::ApicIdNotInMadt);
             }
-            initialize_apic_registers(&mut registers, apic::APIC_SPURIOUS_VECTOR)
+            let version = initialize_apic_registers(&mut registers, apic::APIC_SPURIOUS_VECTOR)?;
+            LOCAL_APIC_EOI_BASE.store(0, Ordering::Relaxed);
+            LOCAL_APIC_EOI_MODE.store(LOCAL_APIC_EOI_X2APIC, Ordering::Release);
+            Ok(version)
         }
         apic::ApicMode::XApic | apic::ApicMode::Disabled => {
             if state.mode == apic::ApicMode::Disabled {
@@ -501,7 +625,10 @@ pub unsafe fn enable_and_initialize_local_apic(
             if !enabled_apic_ids.contains(&registers.apic_id()) {
                 return Err(ApicInitError::ApicIdNotInMadt);
             }
-            initialize_apic_registers(&mut registers, apic::APIC_SPURIOUS_VECTOR)
+            let version = initialize_apic_registers(&mut registers, apic::APIC_SPURIOUS_VECTOR)?;
+            LOCAL_APIC_EOI_BASE.store(madt_address, Ordering::Relaxed);
+            LOCAL_APIC_EOI_MODE.store(LOCAL_APIC_EOI_XAPIC, Ordering::Release);
+            Ok(version)
         }
     }
 }
@@ -634,18 +761,19 @@ fn write_msr(register: u32, value: u64) {
     }
 }
 
-pub fn table_addresses() -> [u64; 14] {
+pub fn table_addresses() -> [u64; 16] {
     let gdt = core::ptr::addr_of!(GDT) as u64;
     let idt = core::ptr::addr_of!(IDT) as u64;
     let tss = core::ptr::addr_of!(TSS) as u64;
     // SAFETY: these operations take addresses of static stacks without creating
     // references or modifying their storage.
-    let (ring0, double_fault, nmi, page_fault) = unsafe {
+    let (ring0, double_fault, nmi, page_fault, irq) = unsafe {
         (
             core::ptr::addr_of_mut!(RING0_STACK.0) as u64,
             core::ptr::addr_of_mut!(DOUBLE_FAULT_STACK.0) as u64,
             core::ptr::addr_of_mut!(NMI_STACK.0) as u64,
             core::ptr::addr_of_mut!(PAGE_FAULT_STACK.0) as u64,
+            core::ptr::addr_of_mut!(IRQ_STACK.0) as u64,
         )
     };
     [
@@ -663,6 +791,8 @@ pub fn table_addresses() -> [u64; 14] {
         nmi + STACK_SIZE as u64 - 1,
         page_fault,
         page_fault + STACK_SIZE as u64 - 1,
+        irq,
+        irq + STACK_SIZE as u64 - 1,
     ]
 }
 
@@ -695,15 +825,20 @@ unsafe fn initialize_gdt_and_tss() {
             .cast::<u8>()
             .add(STACK_SIZE)
     };
+    let irq_top = unsafe {
+        core::ptr::addr_of_mut!(IRQ_STACK.0)
+            .cast::<u8>()
+            .add(STACK_SIZE)
+    };
     let tss = TaskStateSegment {
         reserved0: 0,
         privilege_stack_table: [ring0_top as u64, 0, 0],
         reserved1: 0,
         interrupt_stack_table: [
-            0,
-            nmi_top as u64,
             double_fault_top as u64,
+            nmi_top as u64,
             page_fault_top as u64,
+            irq_top as u64,
             0,
             0,
             0,
@@ -735,7 +870,7 @@ struct CpuFeatures {
     nx_enabled: bool,
 }
 
-/// Turn on supervisor write protection and NX support when advertised by CPUID.
+/// Turn on supervisor protections and initialize the x86_64 FPU/SSE state.
 fn enable_cpu_protections() -> CpuFeatures {
     let max_extended = __cpuid(0x8000_0000).eax;
     let nx_supported = if max_extended >= 0x8000_0001 {
@@ -764,8 +899,21 @@ fn enable_cpu_protections() -> CpuFeatures {
     // SAFETY: CR0.WP enforces read-only page permissions for supervisor code.
     unsafe {
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
-        cr0 |= 1 << 16;
+        cr0 = (cr0 | (1 << 1) | (1 << 5) | (1 << 16)) & !((1 << 2) | (1 << 3));
         asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack, preserves_flags));
+
+        let mut cr4: u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        cr4 |= (1 << 9) | (1 << 10); // OSFXSR and OSXMMEXCPT
+        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+
+        let initial_mxcsr = 0x1f80u32;
+        asm!(
+            "fninit",
+            "ldmxcsr [{mxcsr}]",
+            mxcsr = in(reg) &initial_mxcsr,
+            options(nostack)
+        );
     }
     CpuFeatures {
         nx_enabled: nx_supported,

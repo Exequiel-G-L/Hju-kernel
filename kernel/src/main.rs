@@ -174,6 +174,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         serial::write_u64(location.line() as u64);
         serial::write(b"\r\n");
     }
+    arch::write_interrupt_counts();
     halt()
 }
 
@@ -338,8 +339,8 @@ fn activate_kernel_root(
     let Some(bitmap_end) = last_address(info.frame_bitmap_address, info.frame_bitmap_bytes) else {
         return Err(MapError::InvalidRange);
     };
-    let mut critical = [0u64; 29 + acpi::MAX_MADT_IO_APICS];
-    let mut critical_count = 28usize;
+    let mut critical = [0u64; 31 + acpi::MAX_MADT_IO_APICS];
+    let mut critical_count = 30usize;
     critical[0] = boot_info as u64;
     critical[1] = info_end;
     critical[2] = info.memory_map_address;
@@ -349,9 +350,9 @@ fn activate_kernel_root(
     critical[6] = boot_paging::table_pool_address();
     critical[7..9].copy_from_slice(&boot_paging::active_mapper_addresses());
     critical[9] = _start as *const () as u64;
-    critical[10..24].copy_from_slice(&arch::table_addresses());
-    critical[24..26].copy_from_slice(&heap_addresses());
-    critical[26..28].copy_from_slice(&allocator_addresses());
+    critical[10..26].copy_from_slice(&arch::table_addresses());
+    critical[26..28].copy_from_slice(&heap_addresses());
+    critical[28..30].copy_from_slice(&allocator_addresses());
     match apic_startup {
         Some((state, address)) if state.mode != apic::ApicMode::X2Apic => {
             critical[critical_count] = address;
