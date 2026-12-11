@@ -1,0 +1,350 @@
+//! Stable, hardware-independent Hjú x86-64 process and syscall ABI primitives.
+//!
+//! This module defines the v1 register convention and validates user addresses
+//! and return state. The privileged SYSCALL entry path and dispatcher are not
+//! wired yet; keeping these contracts pure makes them testable before user mode
+//! is enabled.
+
+pub const ABI_MAJOR: u16 = 1;
+pub const ABI_MINOR: u16 = 0;
+pub const ABI_VERSION_WORD: u64 = (ABI_MAJOR as u64) << 32 | ABI_MINOR as u64;
+
+/// Syscall number used by a future dispatcher to query this ABI version.
+pub const SYS_ABI_VERSION: u64 = 0;
+
+/// Highest canonical user virtual address for the kernel's current four-level
+/// paging mode (48-bit virtual addresses).
+pub const MAX_USER_ADDRESS: u64 = 0x0000_7fff_ffff_ffff;
+pub const MAX_SYSCALL_ERRNO: u16 = 4095;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnknownSyscall(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub enum SyscallNumber {
+    AbiVersion = SYS_ABI_VERSION,
+}
+
+impl TryFrom<u64> for SyscallNumber {
+    type Error = UnknownSyscall;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        match value {
+            SYS_ABI_VERSION => Ok(Self::AbiVersion),
+            _ => Err(UnknownSyscall(value)),
+        }
+    }
+}
+
+/// Arguments as received by the x86-64 SYSCALL instruction.
+///
+/// The number is in RAX. Arguments are in RDI, RSI, RDX, R10, R8, R9; RCX and
+/// R11 are clobbered by the instruction. This matches the established x86-64
+/// syscall register convention.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct SyscallArguments {
+    pub arg0: u64,
+    pub arg1: u64,
+    pub arg2: u64,
+    pub arg3: u64,
+    pub arg4: u64,
+    pub arg5: u64,
+}
+
+impl SyscallArguments {
+    pub const fn from_registers(rdi: u64, rsi: u64, rdx: u64, r10: u64, r8: u64, r9: u64) -> Self {
+        Self {
+            arg0: rdi,
+            arg1: rsi,
+            arg2: rdx,
+            arg3: r10,
+            arg4: r8,
+            arg5: r9,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u16)]
+pub enum Errno {
+    OperationNotPermitted = 1,
+    NoSuchFileOrDirectory = 2,
+    Interrupted = 4,
+    Io = 5,
+    BadFileDescriptor = 9,
+    TryAgain = 11,
+    OutOfMemory = 12,
+    PermissionDenied = 13,
+    Fault = 14,
+    Busy = 16,
+    InvalidArgument = 22,
+    NotImplemented = 38,
+}
+
+/// Raw value returned in RAX. Errors use the conventional negative errno
+/// encoding in the inclusive range -1 through -4095.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct SyscallReturn(u64);
+
+impl SyscallReturn {
+    pub const fn success(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub const fn failure(error: Errno) -> Self {
+        Self((-(error as i64)) as u64)
+    }
+
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    pub fn error_code(self) -> Option<u16> {
+        let value = self.0 as i64;
+        if value < 0 && value >= -(MAX_SYSCALL_ERRNO as i64) {
+            Some((-value) as u16)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UserRangeError {
+    EmptyRange,
+    NullAddress,
+    OutsideUserRange,
+    Overflow,
+}
+
+/// A checked, non-empty byte range contained in the user half of the current
+/// 48-bit virtual address space. This checks arithmetic and canonicality only;
+/// callers must still verify that every covered page is mapped with the
+/// required permissions before accessing the memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UserAddressRange {
+    start: u64,
+    end_exclusive: u64,
+}
+
+impl UserAddressRange {
+    pub fn new(start: u64, length: u64) -> Result<Self, UserRangeError> {
+        if length == 0 {
+            return Err(UserRangeError::EmptyRange);
+        }
+        if start == 0 {
+            return Err(UserRangeError::NullAddress);
+        }
+        let last = start
+            .checked_add(length - 1)
+            .ok_or(UserRangeError::Overflow)?;
+        if last > MAX_USER_ADDRESS {
+            return Err(UserRangeError::OutsideUserRange);
+        }
+        Ok(Self {
+            start,
+            end_exclusive: last + 1,
+        })
+    }
+
+    pub const fn start(self) -> u64 {
+        self.start
+    }
+
+    /// The one-past-the-end value may equal MAX_USER_ADDRESS + 1.
+    pub const fn end_exclusive(self) -> u64 {
+        self.end_exclusive
+    }
+
+    pub const fn contains(self, address: u64) -> bool {
+        address >= self.start && address < self.end_exclusive
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UserContextError {
+    InstructionPointerOutsideUserRange,
+    StackPointerOutsideUserRange,
+    InvalidRflags,
+}
+
+/// Register state accepted for a future return to CPL 3.
+///
+/// Reserved bits are rejected. IOPL, NT, and VM are never accepted. The fixed
+/// bit 1 is required; user-modifiable arithmetic, tracing, direction,
+/// interrupt, resume, alignment-check, and ID bits may be preserved. Kernel
+/// entry code must still clear DF (and AC when SMAP is enabled) before calling
+/// Rust code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UserReturnState {
+    pub instruction_pointer: u64,
+    pub stack_pointer: u64,
+    pub rflags: u64,
+}
+
+const RFLAGS_FIXED_ONE: u64 = 1 << 1;
+const RFLAGS_USER_MUTABLE: u64 = (1 << 0)  // CF
+    | (1 << 2)  // PF
+    | (1 << 4)  // AF
+    | (1 << 6)  // ZF
+    | (1 << 7)  // SF
+    | (1 << 8)  // TF
+    | (1 << 9)  // IF
+    | (1 << 10) // DF
+    | (1 << 11) // OF
+    | (1 << 16) // RF
+    | (1 << 18) // AC
+    | (1 << 21); // ID
+const RFLAGS_USER_ALLOWED: u64 = RFLAGS_FIXED_ONE | RFLAGS_USER_MUTABLE;
+
+impl UserReturnState {
+    pub fn validate(self) -> Result<Self, UserContextError> {
+        if !is_user_address(self.instruction_pointer) {
+            return Err(UserContextError::InstructionPointerOutsideUserRange);
+        }
+        if !is_user_address(self.stack_pointer) {
+            return Err(UserContextError::StackPointerOutsideUserRange);
+        }
+        if self.rflags & RFLAGS_FIXED_ONE == 0 || self.rflags & !RFLAGS_USER_ALLOWED != 0 {
+            return Err(UserContextError::InvalidRflags);
+        }
+        Ok(self)
+    }
+}
+
+const fn is_user_address(address: u64) -> bool {
+    address != 0 && address <= MAX_USER_ADDRESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syscall_arguments_follow_the_x86_64_register_order() {
+        assert_eq!(
+            SyscallArguments::from_registers(1, 2, 3, 4, 5, 6),
+            SyscallArguments {
+                arg0: 1,
+                arg1: 2,
+                arg2: 3,
+                arg3: 4,
+                arg4: 5,
+                arg5: 6,
+            }
+        );
+    }
+
+    #[test]
+    fn syscall_number_decoder_rejects_unassigned_numbers() {
+        assert_eq!(
+            SyscallNumber::try_from(SYS_ABI_VERSION),
+            Ok(SyscallNumber::AbiVersion)
+        );
+        assert_eq!(SyscallNumber::try_from(1), Err(UnknownSyscall(1)));
+        assert_eq!(
+            SyscallNumber::try_from(u64::MAX),
+            Err(UnknownSyscall(u64::MAX))
+        );
+    }
+
+    #[test]
+    fn syscall_returns_encode_errno_and_only_classify_the_reserved_error_range() {
+        let failure = SyscallReturn::failure(Errno::NotImplemented);
+        assert_eq!(failure.raw(), (-38i64) as u64);
+        assert_eq!(failure.error_code(), Some(38));
+        assert_eq!(SyscallReturn::success(0).error_code(), None);
+        assert_eq!(
+            SyscallReturn::from_raw((-4095i64) as u64).error_code(),
+            Some(4095)
+        );
+        assert_eq!(
+            SyscallReturn::from_raw((-4096i64) as u64).error_code(),
+            None
+        );
+    }
+
+    #[test]
+    fn user_ranges_check_empty_null_overflow_and_the_upper_boundary() {
+        assert_eq!(
+            UserAddressRange::new(0x1000, 0),
+            Err(UserRangeError::EmptyRange)
+        );
+        assert_eq!(
+            UserAddressRange::new(0, 1),
+            Err(UserRangeError::NullAddress)
+        );
+        assert_eq!(
+            UserAddressRange::new(u64::MAX, 2),
+            Err(UserRangeError::Overflow)
+        );
+        assert_eq!(
+            UserAddressRange::new(MAX_USER_ADDRESS, 2),
+            Err(UserRangeError::OutsideUserRange)
+        );
+
+        let last_byte = UserAddressRange::new(MAX_USER_ADDRESS, 1).unwrap();
+        assert_eq!(last_byte.start(), MAX_USER_ADDRESS);
+        assert_eq!(last_byte.end_exclusive(), MAX_USER_ADDRESS + 1);
+        assert!(last_byte.contains(MAX_USER_ADDRESS));
+        assert!(!last_byte.contains(MAX_USER_ADDRESS + 1));
+    }
+
+    #[test]
+    fn user_return_state_rejects_kernel_addresses_and_privileged_flags() {
+        let valid = UserReturnState {
+            instruction_pointer: 0x400000,
+            stack_pointer: 0x7fff_ffff_f000,
+            rflags: RFLAGS_FIXED_ONE | (1 << 9),
+        };
+        assert_eq!(valid.validate(), Ok(valid));
+
+        assert_eq!(
+            UserReturnState {
+                instruction_pointer: 0xffff_8000_0000_0000,
+                ..valid
+            }
+            .validate(),
+            Err(UserContextError::InstructionPointerOutsideUserRange)
+        );
+        assert_eq!(
+            UserReturnState {
+                stack_pointer: 0,
+                ..valid
+            }
+            .validate(),
+            Err(UserContextError::StackPointerOutsideUserRange)
+        );
+        assert_eq!(
+            UserReturnState {
+                rflags: RFLAGS_FIXED_ONE | (3 << 12),
+                ..valid
+            }
+            .validate(),
+            Err(UserContextError::InvalidRflags)
+        );
+        assert_eq!(
+            UserReturnState {
+                rflags: RFLAGS_FIXED_ONE | (1 << 17),
+                ..valid
+            }
+            .validate(),
+            Err(UserContextError::InvalidRflags)
+        );
+        assert_eq!(
+            UserReturnState {
+                rflags: 1 << 9,
+                ..valid
+            }
+            .validate(),
+            Err(UserContextError::InvalidRflags)
+        );
+    }
+}

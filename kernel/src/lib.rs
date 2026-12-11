@@ -15,3 +15,4 @@ pub mod memory;
 pub mod paging;
 pub mod smp;
 pub mod sync;
+pub mod syscall_abi;
