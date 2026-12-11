@@ -1,5 +1,7 @@
 //! x86_64 CPU tables owned by the kernel.
+use alloc::alloc::{alloc_zeroed, dealloc};
 use core::{
+    alloc::Layout,
     arch::{asm, global_asm, x86_64::__cpuid},
     mem::size_of,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -314,6 +316,28 @@ const STACK_SIZE: usize = 16 * 1024;
 #[repr(align(16))]
 struct CpuStack([u8; STACK_SIZE]);
 
+struct ApInterruptState {
+    gdt: [u64; 5],
+    tss: TaskStateSegment,
+    ring0_stack: CpuStack,
+    double_fault_stack: CpuStack,
+    nmi_stack: CpuStack,
+    page_fault_stack: CpuStack,
+    irq_stack: CpuStack,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApArchitectureError {
+    InvalidCpuIndex,
+    AlreadyPrepared,
+    AllocationFailed,
+    StateUnavailable,
+    IncompatibleNxSupport,
+}
+
+static AP_INTERRUPT_STATES: [AtomicU64; smp::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; smp::MAX_CPUS];
+
 static mut GDT: [u64; 5] = [0; 5];
 static mut IDT: [IdtGate; 256] = [IdtGate::EMPTY; 256];
 static mut TSS: TaskStateSegment = TaskStateSegment {
@@ -494,6 +518,131 @@ pub fn init() {
     } else {
         crate::serial::write(b"CPU: CR0.WP enabled; NX unavailable\r\n");
     }
+}
+
+/// Reserve and initialize an AP's private GDT, TSS, ring-0 stack, and IST
+/// stacks. Call this on the BSP after the kernel heap is available and before
+/// sending INIT/SIPI to this CPU.
+pub fn prepare_application_processor(index: usize) -> Result<(), ApArchitectureError> {
+    let slot = AP_INTERRUPT_STATES
+        .get(index)
+        .ok_or(ApArchitectureError::InvalidCpuIndex)?;
+    if slot.load(Ordering::Acquire) != 0 {
+        return Err(ApArchitectureError::AlreadyPrepared);
+    }
+    let layout = Layout::new::<ApInterruptState>();
+    // SAFETY: layout is valid for ApInterruptState and the allocation is
+    // initialized before its address is published to any other CPU.
+    let state = unsafe { alloc_zeroed(layout).cast::<ApInterruptState>() };
+    if state.is_null() {
+        return Err(ApArchitectureError::AllocationFailed);
+    }
+    // SAFETY: all-zero bytes are a valid initial state for integer fields and
+    // byte arrays in ApInterruptState; allocation avoids a large stack copy.
+    unsafe {
+        initialize_cpu_tables(
+            core::ptr::addr_of_mut!((*state).gdt).cast::<u64>(),
+            core::ptr::addr_of_mut!((*state).tss),
+            [
+                core::ptr::addr_of_mut!((*state).ring0_stack),
+                core::ptr::addr_of_mut!((*state).double_fault_stack),
+                core::ptr::addr_of_mut!((*state).nmi_stack),
+                core::ptr::addr_of_mut!((*state).page_fault_stack),
+                core::ptr::addr_of_mut!((*state).irq_stack),
+            ],
+        );
+    }
+    match slot.compare_exchange(0, state as u64, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Ok(()),
+        Err(_) => {
+            // SAFETY: publication failed, so no other CPU can hold this pointer.
+            unsafe {
+                state.drop_in_place();
+                dealloc(state.cast::<u8>(), layout);
+            }
+            Err(ApArchitectureError::AlreadyPrepared)
+        }
+    }
+}
+
+/// Return the stack an AP trampoline can use after switching to the kernel's
+/// long-mode address space.
+#[allow(dead_code)] // Consumed when the AP trampoline startup path is enabled.
+pub fn application_processor_bootstrap_stack(index: usize) -> Result<u64, ApArchitectureError> {
+    let address = AP_INTERRUPT_STATES
+        .get(index)
+        .ok_or(ApArchitectureError::InvalidCpuIndex)?
+        .load(Ordering::Acquire);
+    if address == 0 {
+        return Err(ApArchitectureError::StateUnavailable);
+    }
+    let state = address as *const ApInterruptState;
+    // SAFETY: release publication stores a live allocation that remains owned
+    // by the kernel for the lifetime of this CPU slot.
+    let top = unsafe {
+        core::ptr::addr_of!((*state).ring0_stack)
+            .cast::<u8>()
+            .add(STACK_SIZE)
+    };
+    Ok(top as u64)
+}
+
+/// Install the previously prepared AP tables and shared kernel IDT.
+///
+/// # Safety
+/// Must run on the AP identified by `index`, with its local interrupts disabled
+/// and the shared kernel mappings active. The AP must not be published online
+/// until this function succeeds and its local APIC is initialized.
+#[allow(dead_code)] // Consumed by the AP long-mode entry point under construction.
+pub unsafe fn initialize_application_processor(index: usize) -> Result<(), ApArchitectureError> {
+    // Keep the AP quiescent while replacing the firmware descriptor tables.
+    unsafe { asm!("cli", "cld", options(nomem, nostack)) };
+    let address = AP_INTERRUPT_STATES
+        .get(index)
+        .ok_or(ApArchitectureError::InvalidCpuIndex)?
+        .load(Ordering::Acquire);
+    if address == 0 {
+        return Err(ApArchitectureError::StateUnavailable);
+    }
+    let features = enable_cpu_protections();
+    if NX_ENABLED.load(Ordering::Acquire) && !features.nx_enabled {
+        return Err(ApArchitectureError::IncompatibleNxSupport);
+    }
+    let state = address as *const ApInterruptState;
+    // SAFETY: the AP owns this prepared descriptor state, and IF is clear.
+    let gdt = unsafe { core::ptr::addr_of!((*state).gdt).cast::<u64>() };
+    let gdtr = TablePointer {
+        limit: (size_of::<[u64; 5]>() - 1) as u16,
+        base: gdt as u64,
+    };
+    // SAFETY: the private GDT and TSS descriptor are initialized and permanent.
+    unsafe {
+        asm!(
+            "lgdt [{gdtr}]",
+            "push 0x08",
+            "lea rax, [rip + 2f]",
+            "push rax",
+            "retfq",
+            "2:",
+            "mov ax, 0x10",
+            "mov ds, ax",
+            "mov es, ax",
+            "mov ss, ax",
+            "xor eax, eax",
+            "mov fs, ax",
+            "mov gs, ax",
+            "mov ax, 0x18",
+            "ltr ax",
+            gdtr = in(reg) &gdtr,
+            out("rax") _,
+        );
+        let idtr = TablePointer {
+            limit: (size_of::<[IdtGate; 256]>() - 1) as u16,
+            base: core::ptr::addr_of!(IDT) as u64,
+        };
+        asm!("lidt [{0}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));
+    }
+    Ok(())
 }
 
 pub fn nx_enabled() -> bool {
@@ -921,10 +1070,11 @@ fn write_msr(register: u32, value: u64) {
     }
 }
 
-pub fn table_addresses() -> [u64; 16] {
+pub fn table_addresses() -> [u64; 18] {
     let gdt = core::ptr::addr_of!(GDT) as u64;
     let idt = core::ptr::addr_of!(IDT) as u64;
     let tss = core::ptr::addr_of!(TSS) as u64;
+    let ap_states = core::ptr::addr_of!(AP_INTERRUPT_STATES) as u64;
     // SAFETY: these operations take addresses of static stacks without creating
     // references or modifying their storage.
     let (ring0, double_fault, nmi, page_fault, irq) = unsafe {
@@ -953,65 +1103,60 @@ pub fn table_addresses() -> [u64; 16] {
         page_fault + STACK_SIZE as u64 - 1,
         irq,
         irq + STACK_SIZE as u64 - 1,
+        ap_states,
+        ap_states + size_of::<[AtomicU64; smp::MAX_CPUS]>() as u64 - 1,
     ]
 }
 
 /// Populate a private GDT, TSS and emergency stacks before loading the GDT.
 unsafe fn initialize_gdt_and_tss() {
-    let gdt = core::ptr::addr_of_mut!(GDT).cast::<u64>();
-    // SAFETY: initialization runs once with interrupts disabled; GDT is writable static storage.
+    // SAFETY: BSP initialization runs once with interrupts disabled; every
+    // pointer names the matching writable static GDT, TSS, or stack.
+    unsafe {
+        initialize_cpu_tables(
+            core::ptr::addr_of_mut!(GDT).cast::<u64>(),
+            core::ptr::addr_of_mut!(TSS),
+            [
+                core::ptr::addr_of_mut!(RING0_STACK),
+                core::ptr::addr_of_mut!(DOUBLE_FAULT_STACK),
+                core::ptr::addr_of_mut!(NMI_STACK),
+                core::ptr::addr_of_mut!(PAGE_FAULT_STACK),
+                core::ptr::addr_of_mut!(IRQ_STACK),
+            ],
+        );
+    }
+}
+
+/// Initialize one isolated CPU's descriptor tables and emergency stacks.
+unsafe fn initialize_cpu_tables(
+    gdt: *mut u64,
+    tss_pointer: *mut TaskStateSegment,
+    stacks: [*mut CpuStack; 5],
+) {
+    // SAFETY: caller provides live, exclusive, suitably sized table storage.
     unsafe {
         gdt.add(0).write(0);
         gdt.add(1).write(0x00AF_9A00_0000_FFFF);
         gdt.add(2).write(0x00CF_9200_0000_FFFF);
     }
-    let ring0_top = unsafe {
-        core::ptr::addr_of_mut!(RING0_STACK.0)
-            .cast::<u8>()
-            .add(STACK_SIZE)
-    };
-    let double_fault_top = unsafe {
-        core::ptr::addr_of_mut!(DOUBLE_FAULT_STACK.0)
-            .cast::<u8>()
-            .add(STACK_SIZE)
-    };
-    let nmi_top = unsafe {
-        core::ptr::addr_of_mut!(NMI_STACK.0)
-            .cast::<u8>()
-            .add(STACK_SIZE)
-    };
-    let page_fault_top = unsafe {
-        core::ptr::addr_of_mut!(PAGE_FAULT_STACK.0)
-            .cast::<u8>()
-            .add(STACK_SIZE)
-    };
-    let irq_top = unsafe {
-        core::ptr::addr_of_mut!(IRQ_STACK.0)
-            .cast::<u8>()
-            .add(STACK_SIZE)
-    };
+    let mut tops = [0u64; 5];
+    for (index, stack) in stacks.into_iter().enumerate() {
+        // SAFETY: each pointer addresses a full STACK_SIZE CpuStack in the
+        // exclusive state being initialized.
+        tops[index] = unsafe { stack.cast::<u8>().add(STACK_SIZE) as u64 };
+    }
     let tss = TaskStateSegment {
         reserved0: 0,
-        privilege_stack_table: [ring0_top as u64, 0, 0],
+        privilege_stack_table: [tops[0], 0, 0],
         reserved1: 0,
-        interrupt_stack_table: [
-            double_fault_top as u64,
-            nmi_top as u64,
-            page_fault_top as u64,
-            irq_top as u64,
-            0,
-            0,
-            0,
-        ],
+        interrupt_stack_table: [tops[1], tops[2], tops[3], tops[4], 0, 0, 0],
         reserved2: 0,
         reserved3: 0,
         io_map_base: size_of::<TaskStateSegment>() as u16,
     };
-    // SAFETY: TSS is aligned static storage; write_unaligned respects its packed layout.
-    unsafe {
-        core::ptr::addr_of_mut!(TSS).write_unaligned(tss);
-    }
-    let base = core::ptr::addr_of!(TSS) as u64;
+    // SAFETY: unaligned write respects the packed layout of the TSS.
+    unsafe { tss_pointer.write_unaligned(tss) };
+    let base = tss_pointer as u64;
     let limit = (size_of::<TaskStateSegment>() - 1) as u64;
     let low = (limit & 0xFFFF)
         | ((base & 0xFFFF) << 16)

@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+extern crate alloc;
 use core::{
     alloc::{GlobalAlloc, Layout},
     arch::asm,
@@ -556,8 +557,8 @@ fn activate_kernel_root(
     let Some(bitmap_end) = last_address(info.frame_bitmap_address, info.frame_bitmap_bytes) else {
         return Err(MapError::InvalidRange);
     };
-    let mut critical = [0u64; 39 + acpi::MAX_MADT_IO_APICS];
-    let mut critical_count = 38usize;
+    let mut critical = [0u64; 41 + acpi::MAX_MADT_IO_APICS];
+    let mut critical_count = 40usize;
     critical[0] = boot_info as u64;
     critical[1] = info_end;
     critical[2] = info.memory_map_address;
@@ -567,10 +568,10 @@ fn activate_kernel_root(
     critical[6] = boot_paging::table_pool_address();
     critical[7..11].copy_from_slice(&boot_paging::active_mapper_addresses());
     critical[11] = _start as *const () as u64;
-    critical[12..28].copy_from_slice(&arch::table_addresses());
-    critical[28..30].copy_from_slice(&heap_addresses());
-    critical[30..34].copy_from_slice(&allocator_addresses());
-    critical[34..38].copy_from_slice(&smp_state_addresses());
+    critical[12..30].copy_from_slice(&arch::table_addresses());
+    critical[30..32].copy_from_slice(&heap_addresses());
+    critical[32..36].copy_from_slice(&allocator_addresses());
+    critical[36..40].copy_from_slice(&smp_state_addresses());
     match apic_startup {
         Some((state, address)) if state.mode != apic::ApicMode::X2Apic => {
             critical[critical_count] = address;
@@ -616,6 +617,27 @@ fn activate_kernel_root(
                         serial::write(b"; online: ");
                         serial::write_u64(smp::CPU_REGISTRY.online_count() as u64);
                         serial::write(b"\r\n");
+                        let mut prepared_ap_states = 0usize;
+                        let mut ap_state_error = false;
+                        for index in 0..smp::CPU_REGISTRY.cpu_count() {
+                            if smp::CPU_REGISTRY.apic_id(index) == Some(version.apic_id) {
+                                continue;
+                            }
+                            if arch::prepare_application_processor(index).is_err() {
+                                ap_state_error = true;
+                                break;
+                            }
+                            prepared_ap_states += 1;
+                        }
+                        if ap_state_error {
+                            serial::write(
+                                b"SMP: per-CPU descriptor allocation failed; AP startup remains disabled\r\n",
+                            );
+                        } else {
+                            serial::write(b"SMP: private GDT/TSS/IST prepared for APs: ");
+                            serial::write_u64(prepared_ap_states as u64);
+                            serial::write(b"; AP startup remains disabled\r\n");
+                        }
                     }
                     Err(_) => {
                         serial::write(b"SMP inventory rejected; AP startup remains disabled\r\n")
