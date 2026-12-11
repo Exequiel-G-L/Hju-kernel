@@ -4,6 +4,7 @@
 //! entry covering a Global System Interrupt. They do not unmask hardware.
 
 use crate::acpi::MadtInterruptOverride;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 const ISA_BUS_ID: u8 = 0;
 const ISA_IRQ_COUNT: u8 = 16;
@@ -53,6 +54,123 @@ pub enum VectorAllocationError {
     Exhausted,
     ReservedVector,
     NotAllocated,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InterruptHandlerError {
+    InvalidVector,
+    AlreadyRegistered,
+    NotRegistered,
+    HandlerMismatch,
+}
+
+pub type InterruptHandler = extern "C" fn(u8);
+
+/// Lock-free table of static device interrupt handlers.
+struct InterruptHandlerTable {
+    handlers: [AtomicUsize; 256],
+}
+
+impl InterruptHandlerTable {
+    pub const fn new() -> Self {
+        Self {
+            handlers: [const { AtomicUsize::new(0) }; 256],
+        }
+    }
+
+    fn register(&self, vector: u8, handler: InterruptHandler) -> Result<(), InterruptHandlerError> {
+        if !(FIRST_DEVICE_VECTOR..=LAST_DEVICE_VECTOR).contains(&vector) {
+            return Err(InterruptHandlerError::InvalidVector);
+        }
+        self.handlers[usize::from(vector)]
+            .compare_exchange(0, handler as usize, Ordering::Release, Ordering::Relaxed)
+            .map(|_| ())
+            .map_err(|_| InterruptHandlerError::AlreadyRegistered)
+    }
+
+    fn get(&self, vector: u8) -> Option<InterruptHandler> {
+        let address = self.handlers[usize::from(vector)].load(Ordering::Acquire);
+        if address == 0 {
+            None
+        } else {
+            // SAFETY: only `register` stores non-null function pointers here.
+            Some(unsafe { core::mem::transmute::<usize, InterruptHandler>(address) })
+        }
+    }
+
+    /// Remove a handler after its device route has been masked and all CPUs
+    /// that could have loaded the function pointer have quiesced.
+    ///
+    /// # Safety
+    /// The caller must mask the hardware route and synchronize in-flight
+    /// handlers before reclaiming the handler's code or data.
+    unsafe fn unregister(
+        &self,
+        vector: u8,
+        handler: InterruptHandler,
+    ) -> Result<(), InterruptHandlerError> {
+        if !(FIRST_DEVICE_VECTOR..=LAST_DEVICE_VECTOR).contains(&vector) {
+            return Err(InterruptHandlerError::InvalidVector);
+        }
+        match self.handlers[usize::from(vector)].compare_exchange(
+            handler as usize,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(0) => Err(InterruptHandlerError::NotRegistered),
+            Err(_) => Err(InterruptHandlerError::HandlerMismatch),
+        }
+    }
+}
+
+impl Default for InterruptHandlerTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static DEVICE_IRQ_HANDLERS: InterruptHandlerTable = InterruptHandlerTable::new();
+
+/// Install a device handler while its I/O APIC route is masked.
+///
+/// # Safety
+/// `vector` must already be allocated with `VectorAllocator`. Keep the hardware
+/// route masked until this returns. The handler must return promptly and must
+/// not panic, allocate, block, enable nested interrupts, or send Local APIC EOI
+/// itself. Shared state must be safe in hard-interrupt context; this dispatcher
+/// sends EOI after the handler returns.
+pub unsafe fn register_device_irq_handler(
+    vector: u8,
+    handler: InterruptHandler,
+) -> Result<(), InterruptHandlerError> {
+    DEVICE_IRQ_HANDLERS.register(vector, handler)
+}
+
+/// Remove a device handler after masking and draining its interrupt source.
+///
+/// # Safety
+/// The route must remain masked until a replacement is installed or the device
+/// is permanently disabled. Synchronize in-flight handlers before reclaiming
+/// the handler's code or data.
+pub unsafe fn unregister_device_irq_handler(
+    vector: u8,
+    handler: InterruptHandler,
+) -> Result<(), InterruptHandlerError> {
+    // SAFETY: the API caller is responsible for route masking and quiescence.
+    unsafe { DEVICE_IRQ_HANDLERS.unregister(vector, handler) }
+}
+
+/// Invoke the registered handler for a device vector, if one exists.
+///
+/// # Safety
+/// The caller must be the x86 interrupt path with IF clear and with interrupted
+/// general-purpose and FPU/SSE state saved. The caller owns sending the EOI.
+pub unsafe fn dispatch_device_irq(vector: u8) {
+    if let Some(handler) = DEVICE_IRQ_HANDLERS.get(vector) {
+        handler(vector);
+    }
 }
 
 /// Fixed bitmap for device vectors, excluding exceptions, early kernel vectors
@@ -238,11 +356,16 @@ pub fn locate_io_apic_target(
 #[cfg(test)]
 mod tests {
     use super::{
-        FIRST_DEVICE_VECTOR, InterruptPolarity, InterruptRouteError, InterruptTrigger,
-        IoApicGsiRange, LAST_DEVICE_VECTOR, VectorAllocationError, VectorAllocator,
-        encode_masked_io_apic_route, locate_io_apic_target, resolve_isa_irq,
+        FIRST_DEVICE_VECTOR, InterruptHandlerError, InterruptHandlerTable, InterruptPolarity,
+        InterruptRouteError, InterruptTrigger, IoApicGsiRange, LAST_DEVICE_VECTOR,
+        VectorAllocationError, VectorAllocator, dispatch_device_irq, encode_masked_io_apic_route,
+        locate_io_apic_target, register_device_irq_handler, resolve_isa_irq,
+        unregister_device_irq_handler,
     };
     use crate::acpi::MadtInterruptOverride;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LAST_HANDLER_VECTOR: AtomicUsize = AtomicUsize::new(usize::MAX);
 
     fn override_entry(
         bus: u8,
@@ -438,6 +561,72 @@ mod tests {
                 InterruptTrigger::Edge,
             ),
             Err(InterruptRouteError::DestinationOutOfRange)
+        );
+    }
+
+    extern "C" fn first_handler(_: u8) {}
+    extern "C" fn second_handler(_: u8) {}
+    extern "C" fn recording_handler(vector: u8) {
+        LAST_HANDLER_VECTOR.store(usize::from(vector), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn handler_table_registers_atomically_and_requires_masked_quiescence_to_remove() {
+        let table = InterruptHandlerTable::new();
+        assert_eq!(
+            table.register(0x3f, first_handler),
+            Err(InterruptHandlerError::InvalidVector)
+        );
+        assert_eq!(
+            table.register(0xff, first_handler),
+            Err(InterruptHandlerError::InvalidVector)
+        );
+        assert_eq!(table.register(0x40, first_handler), Ok(()));
+        assert_eq!(
+            table.get(0x40).map(|handler| handler as usize),
+            Some(first_handler as *const () as usize)
+        );
+        assert_eq!(
+            table.register(0x40, second_handler),
+            Err(InterruptHandlerError::AlreadyRegistered)
+        );
+        // SAFETY: this local test table is not published and no CPU can run a
+        // handler concurrently; the test models a masked, quiesced route.
+        assert_eq!(
+            unsafe { table.unregister(0x40, second_handler) },
+            Err(InterruptHandlerError::HandlerMismatch)
+        );
+        // SAFETY: same isolated-table conditions as above.
+        assert_eq!(unsafe { table.unregister(0x40, first_handler) }, Ok(()));
+        assert!(table.get(0x40).is_none());
+        // SAFETY: there is no registered handler and the test table is isolated.
+        assert_eq!(
+            unsafe { table.unregister(0x40, first_handler) },
+            Err(InterruptHandlerError::NotRegistered)
+        );
+    }
+
+    #[test]
+    fn public_handler_registration_reaches_dispatcher_and_can_be_removed() {
+        LAST_HANDLER_VECTOR.store(usize::MAX, Ordering::Relaxed);
+        // SAFETY: this host test has no hardware route; it models registration
+        // while masked and unregister after all handler execution has ended.
+        assert_eq!(
+            unsafe { register_device_irq_handler(0x41, recording_handler) },
+            Ok(())
+        );
+        // SAFETY: the test invokes this synchronously with no hardware IRQ or
+        // shared interrupted context.
+        unsafe { dispatch_device_irq(0x41) };
+        assert_eq!(LAST_HANDLER_VECTOR.load(Ordering::Relaxed), 0x41);
+        // SAFETY: no hardware or concurrent test dispatch can reach this entry.
+        assert_eq!(
+            unsafe { unregister_device_irq_handler(0x41, recording_handler) },
+            Ok(())
+        );
+        assert_eq!(
+            LAST_HANDLER_VECTOR.load(Ordering::Relaxed),
+            usize::from(0x41u8)
         );
     }
 }

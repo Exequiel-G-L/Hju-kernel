@@ -8,6 +8,7 @@ use egl_kernel::apic::{
     self, ApicCapabilities, ApicError, ApicInitError, ApicState, ApicVersion, LocalApicRegisters,
     initialize_local_apic as initialize_apic_registers,
 };
+use egl_kernel::interrupts::dispatch_device_irq;
 use egl_kernel::ioapic::{
     IoApicInfo, IoApicInitError, IoApicRegisters, mask_all_redirections as mask_io_apic_inputs,
 };
@@ -523,6 +524,9 @@ extern "C" fn hju_interrupt_dispatch(vector: u64) {
         return;
     }
     INTERRUPT_COUNTS[vector as usize].fetch_add(1, Ordering::Relaxed);
+    // SAFETY: the common assembly stub saved all GPR and x87/SSE state, runs
+    // with IF clear on IST4, and owns the EOI after the handler returns.
+    unsafe { dispatch_device_irq(vector as u8) };
     local_apic_eoi();
 }
 
