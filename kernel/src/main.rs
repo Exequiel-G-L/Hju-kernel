@@ -187,6 +187,12 @@ fn activate_kernel_root(
     info: &BootInfo,
 ) -> Result<(u64, u64), MapError> {
     let mut apic_startup = None;
+    let mut io_apic_startup = [acpi::MadtIoApic {
+        id: 0,
+        address: 0,
+        global_interrupt_base: 0,
+    }; acpi::MAX_MADT_IO_APICS];
+    let mut io_apic_startup_count = 0usize;
     let mut enabled_apic_ids = [u32::MAX; acpi::MAX_MADT_PROCESSORS];
     let mut enabled_apic_count = 0usize;
     if info.flags & BOOT_INFO_HAS_ACPI_RSDP != 0 {
@@ -203,6 +209,30 @@ fn activate_kernel_root(
                     if processor.flags & 1 != 0 {
                         enabled_apic_ids[enabled_apic_count] = processor.apic_id;
                         enabled_apic_count += 1;
+                    }
+                }
+                for io_apic in madt.io_apic_entries() {
+                    let address = u64::from(io_apic.address);
+                    match memory::range_is_mmio_memory(info, address, PAGE_SIZE) {
+                        Ok(true) => match boot_paging::uncacheable_pat_index() {
+                            Ok(pat_index) => match prepared.map_mmio_identity(address, pat_index) {
+                                Ok(_) => {
+                                    io_apic_startup[io_apic_startup_count] = *io_apic;
+                                    io_apic_startup_count += 1;
+                                    serial::write(b"I/O APIC MMIO mapped UC at: 0x");
+                                    serial::write_hex(address);
+                                    serial::write(b"\r\n");
+                                }
+                                Err(_) => serial::write(
+                                    b"I/O APIC MMIO mapping rejected or unavailable\r\n",
+                                ),
+                            },
+                            Err(_) => serial::write(b"I/O APIC skipped: no UC PAT entry\r\n"),
+                        },
+                        Ok(false) => serial::write(
+                            b"I/O APIC skipped: UEFI does not identify its page as exclusive MMIO\r\n",
+                        ),
+                        Err(_) => serial::write(b"I/O APIC skipped: invalid UEFI memory map\r\n"),
                     }
                 }
                 match arch::local_apic_state() {
@@ -308,7 +338,8 @@ fn activate_kernel_root(
     let Some(bitmap_end) = last_address(info.frame_bitmap_address, info.frame_bitmap_bytes) else {
         return Err(MapError::InvalidRange);
     };
-    let mut critical = [0u64; 28];
+    let mut critical = [0u64; 29 + acpi::MAX_MADT_IO_APICS];
+    let mut critical_count = 28usize;
     critical[0] = boot_info as u64;
     critical[1] = info_end;
     critical[2] = info.memory_map_address;
@@ -321,7 +352,18 @@ fn activate_kernel_root(
     critical[10..24].copy_from_slice(&arch::table_addresses());
     critical[24..26].copy_from_slice(&heap_addresses());
     critical[26..28].copy_from_slice(&allocator_addresses());
-    let root = prepared.activate(&critical)?;
+    match apic_startup {
+        Some((state, address)) if state.mode != apic::ApicMode::X2Apic => {
+            critical[critical_count] = address;
+            critical_count += 1;
+        }
+        _ => {}
+    }
+    for io_apic in &io_apic_startup[..io_apic_startup_count] {
+        critical[critical_count] = u64::from(io_apic.address);
+        critical_count += 1;
+    }
+    let root = prepared.activate(&critical[..critical_count])?;
     if let Some((state, local_apic_address)) = apic_startup {
         // SAFETY: IF is clear, ACPI marked this CPU as BSP, xAPIC's identity
         // page (when needed) is active as UC MMIO, and the expected enabled
@@ -343,6 +385,26 @@ fn activate_kernel_root(
                 serial::write(b"\r\n");
             }
             Err(_) => serial::write(b"Local APIC initialization rejected or failed\r\n"),
+        }
+    }
+    for io_apic in &io_apic_startup[..io_apic_startup_count] {
+        let address = u64::from(io_apic.address);
+        // SAFETY: this controller was accepted only after its UEFI descriptor
+        // validated it as exclusive MMIO and the active root mapped it RW/UC.
+        // Boot remains on the BSP with IF clear and no APs can race its selector.
+        match unsafe { arch::mask_io_apic_redirections(address) } {
+            Ok(controller) => {
+                serial::write(b"I/O APIC masked; ID: ");
+                serial::write_u64(u64::from(controller.id));
+                serial::write(b"; version: ");
+                serial::write_u64(u64::from(controller.version));
+                serial::write(b"; redirections: ");
+                serial::write_u64(u64::from(controller.redirection_entries));
+                serial::write(b"; GSI base: ");
+                serial::write_u64(u64::from(io_apic.global_interrupt_base));
+                serial::write(b"\r\n");
+            }
+            Err(_) => serial::write(b"I/O APIC initialization rejected or failed\r\n"),
         }
     }
     Ok((source_root, root))

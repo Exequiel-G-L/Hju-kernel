@@ -8,6 +8,9 @@ use egl_kernel::apic::{
     self, ApicCapabilities, ApicError, ApicInitError, ApicState, ApicVersion, LocalApicRegisters,
     initialize_local_apic as initialize_apic_registers,
 };
+use egl_kernel::ioapic::{
+    IoApicInfo, IoApicInitError, IoApicRegisters, mask_all_redirections as mask_io_apic_inputs,
+};
 
 global_asm!(
     ".macro HJU_OUT",
@@ -499,6 +502,49 @@ pub unsafe fn enable_and_initialize_local_apic(
                 return Err(ApicInitError::ApicIdNotInMadt);
             }
             initialize_apic_registers(&mut registers, apic::APIC_SPURIOUS_VECTOR)
+        }
+    }
+}
+
+/// Mask every external interrupt input on an I/O APIC.
+///
+/// # Safety
+/// `address` must be a writable, supervisor UC mapping of an I/O APIC page.
+/// The caller must run on the BSP with IF clear and before any other CPU or
+/// interrupt handler can access that controller.
+pub unsafe fn mask_io_apic_redirections(address: u64) -> Result<IoApicInfo, IoApicInitError> {
+    if address == 0 || address > u64::from(u32::MAX) || !address.is_multiple_of(4096) {
+        return Err(IoApicInitError::InvalidBaseAddress);
+    }
+    let Some(base) = core::ptr::NonNull::new(address as *mut u32) else {
+        return Err(IoApicInitError::InvalidBaseAddress);
+    };
+    let mut registers = IoApicMmio { base };
+    mask_io_apic_inputs(&mut registers)
+}
+
+struct IoApicMmio {
+    base: core::ptr::NonNull<u32>,
+}
+
+impl IoApicRegisters for IoApicMmio {
+    fn read(&mut self, register: u8) -> u32 {
+        // SAFETY: construction is restricted to a caller that owns a live,
+        // writable UC mapping. The selector/window offsets are within 4 KiB.
+        unsafe {
+            core::ptr::write_volatile(self.base.as_ptr(), u32::from(register));
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            core::ptr::read_volatile(self.base.as_ptr().add(4))
+        }
+    }
+
+    fn write(&mut self, register: u8, value: u32) {
+        // SAFETY: construction is restricted to a caller that owns a live,
+        // writable UC mapping. The selector/window offsets are within 4 KiB.
+        unsafe {
+            core::ptr::write_volatile(self.base.as_ptr(), u32::from(register));
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            core::ptr::write_volatile(self.base.as_ptr().add(4), value);
         }
     }
 }
