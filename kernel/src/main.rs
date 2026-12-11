@@ -216,6 +216,11 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         serial::write(b"boot error: kernel heap initialization failed\r\n");
         halt();
     }
+    if arch::prepare_bootstrap_xstate_area().is_err() {
+        serial::write(
+            b"CPU: extended-state buffer unavailable; user execution remains disabled\r\n",
+        );
+    }
     if boot_info.is_null() {
         serial::write(b"boot error: null BootInfo\r\n");
         halt();
@@ -689,8 +694,8 @@ fn activate_kernel_root(
     let Some(bitmap_end) = last_address(info.frame_bitmap_address, info.frame_bitmap_bytes) else {
         return Err(MapError::InvalidRange);
     };
-    let mut critical = [0u64; 43 + acpi::MAX_MADT_IO_APICS];
-    let mut critical_count = 42usize;
+    let mut critical = [0u64; 54 + 2 + acpi::MAX_MADT_IO_APICS];
+    let mut critical_count = 54usize;
     critical[0] = boot_info as u64;
     critical[1] = info_end;
     critical[2] = info.memory_map_address;
@@ -700,10 +705,10 @@ fn activate_kernel_root(
     critical[6] = boot_paging::table_pool_address();
     critical[7..11].copy_from_slice(&boot_paging::active_mapper_addresses());
     critical[11] = _start as *const () as u64;
-    critical[12..30].copy_from_slice(&arch::table_addresses());
-    critical[30..32].copy_from_slice(&heap_addresses());
-    critical[32..36].copy_from_slice(&allocator_addresses());
-    critical[36..42].copy_from_slice(&smp_state_addresses());
+    critical[12..42].copy_from_slice(&arch::table_addresses());
+    critical[42..44].copy_from_slice(&heap_addresses());
+    critical[44..48].copy_from_slice(&allocator_addresses());
+    critical[48..54].copy_from_slice(&smp_state_addresses());
     if ap_trampoline_ready {
         critical[critical_count] = info.ap_trampoline_address;
         critical_count += 1;

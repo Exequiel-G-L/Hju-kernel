@@ -40,6 +40,7 @@ pub enum XstateError {
     MissingLegacyComponents,
     InvalidAreaSize,
     UnsupportedRequestedState,
+    AreaTooSmall,
 }
 
 /// Whether a processor can honor the kernel-wide state plan selected by the
@@ -97,6 +98,25 @@ pub fn plan(
         xcr0_mask,
         area_size,
     })
+}
+
+/// Initialize one aligned save area into the processor's architectural reset
+/// state. XSAVE uses a zeroed header (all components in init state); FXSAVE
+/// requires explicit x87 control-word and MXCSR defaults.
+pub fn initialize_area(plan: XstatePlan, area: &mut [u8]) -> Result<(), XstateError> {
+    if area.len() < plan.area_size {
+        return Err(XstateError::AreaTooSmall);
+    }
+    let area = &mut area[..plan.area_size];
+    area.fill(0);
+    if plan.mode == SaveMode::Fxsave {
+        if area.len() < FXSAVE_AREA_SIZE {
+            return Err(XstateError::InvalidAreaSize);
+        }
+        area[..2].copy_from_slice(&0x037fu16.to_le_bytes());
+        area[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -213,6 +233,33 @@ mod tests {
         assert_eq!(
             plan(CPUID_XSAVE, CPUID_FXSR, 0, XSTATE_LEGACY, 0),
             Err(XstateError::InvalidAreaSize)
+        );
+    }
+
+    #[test]
+    fn initializes_fxsave_and_xsave_buffers_to_valid_reset_state() {
+        let fxsave = XstatePlan {
+            mode: SaveMode::Fxsave,
+            xcr0_mask: 0,
+            area_size: FXSAVE_AREA_SIZE,
+        };
+        let mut legacy_area = [0xff; FXSAVE_AREA_SIZE];
+        initialize_area(fxsave, &mut legacy_area).unwrap();
+        assert_eq!(&legacy_area[0..2], &0x037fu16.to_le_bytes());
+        assert_eq!(&legacy_area[24..28], &0x1f80u32.to_le_bytes());
+        assert!(legacy_area[2..24].iter().all(|byte| *byte == 0));
+
+        let xsave = XstatePlan {
+            mode: SaveMode::Xsave,
+            xcr0_mask: XSTATE_LEGACY | XSTATE_AVX,
+            area_size: 832,
+        };
+        let mut extended_area = [0xff; 832];
+        initialize_area(xsave, &mut extended_area).unwrap();
+        assert!(extended_area.iter().all(|byte| *byte == 0));
+        assert_eq!(
+            initialize_area(xsave, &mut [0; 831]),
+            Err(XstateError::AreaTooSmall)
         );
     }
 }
