@@ -16,6 +16,7 @@ pub const XSTATE_AVX512_ZMM_HI256: u64 = 1 << 6;
 pub const XSTATE_AVX512_HI16_ZMM: u64 = 1 << 7;
 const XSTATE_LEGACY: u64 = XSTATE_X87 | XSTATE_SSE;
 const XSTATE_AVX512: u64 = XSTATE_AVX512_OPMASK | XSTATE_AVX512_ZMM_HI256 | XSTATE_AVX512_HI16_ZMM;
+const XSTATE_SUPPORTED_BY_KERNEL: u64 = XSTATE_LEGACY | XSTATE_AVX | XSTATE_AVX512;
 const FXSAVE_AREA_SIZE: usize = 512;
 const MIN_XSAVE_AREA_SIZE: usize = 576;
 
@@ -41,6 +42,7 @@ pub enum XstateError {
     InvalidAreaSize,
     UnsupportedRequestedState,
     AreaTooSmall,
+    InvalidPlan,
 }
 
 /// Whether a processor can honor the kernel-wide state plan selected by the
@@ -104,19 +106,34 @@ pub fn plan(
 /// state. XSAVE uses a zeroed header (all components in init state); FXSAVE
 /// requires explicit x87 control-word and MXCSR defaults.
 pub fn initialize_area(plan: XstatePlan, area: &mut [u8]) -> Result<(), XstateError> {
+    match plan.mode {
+        SaveMode::Fxsave if plan.xcr0_mask != 0 || plan.area_size < FXSAVE_AREA_SIZE => {
+            return Err(XstateError::InvalidPlan);
+        }
+        SaveMode::Xsave
+            if !valid_xcr0_mask(plan.xcr0_mask) || plan.area_size < MIN_XSAVE_AREA_SIZE =>
+        {
+            return Err(XstateError::InvalidPlan);
+        }
+        _ => {}
+    }
     if area.len() < plan.area_size {
         return Err(XstateError::AreaTooSmall);
     }
     let area = &mut area[..plan.area_size];
     area.fill(0);
     if plan.mode == SaveMode::Fxsave {
-        if area.len() < FXSAVE_AREA_SIZE {
-            return Err(XstateError::InvalidAreaSize);
-        }
         area[..2].copy_from_slice(&0x037fu16.to_le_bytes());
         area[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
     }
     Ok(())
+}
+
+fn valid_xcr0_mask(mask: u64) -> bool {
+    let avx512_mask = mask & XSTATE_AVX512;
+    mask & XSTATE_LEGACY == XSTATE_LEGACY
+        && mask & !XSTATE_SUPPORTED_BY_KERNEL == 0
+        && (avx512_mask == 0 || (avx512_mask == XSTATE_AVX512 && mask & XSTATE_AVX != 0))
 }
 
 #[cfg(test)]
@@ -261,5 +278,45 @@ mod tests {
             initialize_area(xsave, &mut [0; 831]),
             Err(XstateError::AreaTooSmall)
         );
+    }
+
+    #[test]
+    fn rejects_malformed_plans_without_mutating_the_buffer() {
+        let invalid_plans = [
+            XstatePlan {
+                mode: SaveMode::Fxsave,
+                xcr0_mask: XSTATE_LEGACY,
+                area_size: FXSAVE_AREA_SIZE,
+            },
+            XstatePlan {
+                mode: SaveMode::Xsave,
+                xcr0_mask: XSTATE_X87,
+                area_size: MIN_XSAVE_AREA_SIZE,
+            },
+            XstatePlan {
+                mode: SaveMode::Xsave,
+                xcr0_mask: XSTATE_LEGACY,
+                area_size: FXSAVE_AREA_SIZE,
+            },
+            XstatePlan {
+                mode: SaveMode::Xsave,
+                xcr0_mask: XSTATE_LEGACY | XSTATE_AVX | XSTATE_AVX512_OPMASK,
+                area_size: MIN_XSAVE_AREA_SIZE,
+            },
+            XstatePlan {
+                mode: SaveMode::Xsave,
+                xcr0_mask: XSTATE_LEGACY | (1 << 12),
+                area_size: MIN_XSAVE_AREA_SIZE,
+            },
+        ];
+
+        for plan in invalid_plans {
+            let mut area = [0xa5; FXSAVE_AREA_SIZE];
+            assert_eq!(
+                initialize_area(plan, &mut area),
+                Err(XstateError::InvalidPlan)
+            );
+            assert!(area.iter().all(|byte| *byte == 0xa5));
+        }
     }
 }
