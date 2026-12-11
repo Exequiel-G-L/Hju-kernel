@@ -142,6 +142,8 @@ pub enum MapError {
     NoTableFrames,
     NoActiveRoot,
     ActiveRootAlreadyInstalled,
+    NoDirectMap,
+    NoVirtualAddressSpace,
     InvalidTableFrame,
     NonIdentityMapping,
     MalformedTableEntry,
@@ -154,6 +156,8 @@ pub enum MapError {
     RecursiveMapping,
     UserAddressOutOfRange,
     UnsupportedCacheType,
+    CacheTypeConflict,
+    InvalidMemoryMap,
     AliasedPhysicalAddress,
 }
 
@@ -252,6 +256,74 @@ impl<M: TableMemory> Mapper<M> {
 
     pub const fn supports_1g_pages(&self) -> bool {
         self.one_gib_pages
+    }
+
+    /// Find a consecutive free run of upper-half PML4 slots. The returned
+    /// slots contain no present or software-marked entries and exclude every
+    /// recursive mapping, so they can be reserved for a direct physical map.
+    pub fn find_empty_kernel_pml4_run(&mut self, count: usize) -> Result<Option<usize>, MapError> {
+        if count == 0 || count > ENTRY_COUNT / 2 {
+            return Err(MapError::InvalidRange);
+        }
+        let table = self.table_ptr(self.root)?;
+        for start in ENTRY_COUNT / 2..=ENTRY_COUNT - count {
+            let mut free = true;
+            for index in start..start + count {
+                if self.recursive_slots[index / 64] & (1u64 << (index % 64)) != 0
+                    || unsafe {
+                        ptr::read_volatile(ptr::addr_of!((*table.as_ptr()).entries[index]))
+                    } != 0
+                {
+                    free = false;
+                    break;
+                }
+            }
+            if free {
+                return Ok(Some(start));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Check that all existing aliases overlapping a physical range use the
+    /// same PAT memory type that a new mapping would use.
+    pub fn validate_physical_range_pat_type(
+        &mut self,
+        physical_start: u64,
+        size: u64,
+        pat_index: u8,
+        pat_msr: u64,
+    ) -> Result<(), MapError> {
+        if size == 0 {
+            return Err(MapError::InvalidRange);
+        }
+        if !physical_start.is_multiple_of(PAGE_SIZE) || !size.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::MisalignedAddress);
+        }
+        if pat_index >= 8 {
+            return Err(MapError::InvalidFlags);
+        }
+        let end = physical_start
+            .checked_add(size)
+            .ok_or(MapError::InvalidRange)?;
+        let address_mask = self.address_mask();
+        if physical_start & !address_mask != 0 || end > (1u64 << self.physical_bits) {
+            return Err(MapError::PhysicalAddressOutOfRange);
+        }
+        let expected_type = pat_memory_type(pat_msr, pat_index)?;
+        let root = self.root;
+        scan_physical_range_pat_type(
+            &mut self.memory,
+            root,
+            root,
+            4,
+            physical_start,
+            end,
+            expected_type,
+            pat_msr,
+            address_mask,
+            self.nx_enabled,
+        )
     }
 
     /// Select one of the eight PAT entries for a mapped 4 KiB page.
@@ -1182,6 +1254,94 @@ fn scan_physical_aliases<M: TableMemory>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn scan_physical_range_pat_type<M: TableMemory>(
+    memory: &mut M,
+    frame: u64,
+    root: u64,
+    level: u8,
+    physical_start: u64,
+    physical_end: u64,
+    expected_type: u8,
+    pat_msr: u64,
+    address_mask: u64,
+    nx_enabled: bool,
+) -> Result<(), MapError> {
+    let table = unsafe { memory.table_ptr(frame) }.ok_or(MapError::InvalidTableFrame)?;
+    for index in 0..ENTRY_COUNT {
+        // SAFETY: table_ptr returns a valid table and index is in range.
+        let slot = unsafe { ptr::addr_of!((*table.as_ptr()).entries[index]) };
+        let entry = unsafe { ptr::read_volatile(slot) };
+        if entry & PRESENT == 0 {
+            continue;
+        }
+        if entry & NO_EXECUTE != 0 && !nx_enabled {
+            return Err(MapError::UnsupportedNx);
+        }
+
+        if level == 4 && entry & HUGE_PAGE != 0 {
+            return Err(MapError::HugePageConflict);
+        }
+        if (level == 3 || level == 2) && entry & HUGE_PAGE != 0 {
+            let page_size = if level == 3 {
+                HUGE_1G_PAGE_SIZE
+            } else {
+                HUGE_2M_PAGE_SIZE
+            };
+            validate_entry_address(entry & !PAGE_SIZE, address_mask)?;
+            if entry & address_mask & (page_size - 1) & !PAGE_SIZE != 0 {
+                return Err(MapError::MalformedTableEntry);
+            }
+            let page_start = entry & address_mask & !(page_size - 1);
+            let page_end = page_start
+                .checked_add(page_size)
+                .ok_or(MapError::MalformedTableEntry)?;
+            if physical_start < page_end && page_start < physical_end {
+                let actual_type = pat_memory_type(pat_msr, pat_index(entry, true))?;
+                if actual_type != expected_type {
+                    return Err(MapError::CacheTypeConflict);
+                }
+            }
+            continue;
+        }
+        if level == 1 {
+            validate_entry_address(entry, address_mask)?;
+            let page_start = entry & address_mask;
+            let page_end = page_start
+                .checked_add(PAGE_SIZE)
+                .ok_or(MapError::MalformedTableEntry)?;
+            if physical_start < page_end && page_start < physical_end {
+                let actual_type = pat_memory_type(pat_msr, pat_index(entry, false))?;
+                if actual_type != expected_type {
+                    return Err(MapError::CacheTypeConflict);
+                }
+            }
+            continue;
+        }
+        if entry & HUGE_PAGE != 0 {
+            return Err(MapError::HugePageConflict);
+        }
+        validate_entry_address(entry, address_mask)?;
+        let child = entry & address_mask;
+        if level == 4 && child == root {
+            continue;
+        }
+        scan_physical_range_pat_type(
+            memory,
+            child,
+            root,
+            level - 1,
+            physical_start,
+            physical_end,
+            expected_type,
+            pat_msr,
+            address_mask,
+            nx_enabled,
+        )?;
+    }
+    Ok(())
+}
+
 fn record_mapping_alias(
     alias: &mut Option<MappingAlias>,
     found: MappingAlias,
@@ -1244,6 +1404,18 @@ fn pat_index(entry: u64, large_page: bool) -> u8 {
     (entry & WRITE_THROUGH != 0) as u8
         | (((entry & CACHE_DISABLE != 0) as u8) << 1)
         | (((entry & pat_bit != 0) as u8) << 2)
+}
+
+fn pat_memory_type(pat_msr: u64, index: u8) -> Result<u8, MapError> {
+    if index >= 8 {
+        return Err(MapError::InvalidFlags);
+    }
+    let memory_type = ((pat_msr >> (index * 8)) & 0xff) as u8;
+    if matches!(memory_type, 0 | 1 | 4 | 5 | 6 | 7) {
+        Ok(memory_type)
+    } else {
+        Err(MapError::UnsupportedCacheType)
+    }
 }
 
 fn encode_pat_bits(index: u8, large_page: bool) -> u64 {
@@ -1493,6 +1665,63 @@ mod tests {
             )
             .unwrap();
         assert_eq!(large.translate(HUGE_1G_PAGE_SIZE).unwrap().pat_index, 3);
+    }
+
+    #[test]
+    fn locates_free_upper_pml4_slots_and_respects_occupied_entries() {
+        let mut mapper = mapper(true);
+        assert_eq!(mapper.find_empty_kernel_pml4_run(1), Ok(Some(256)));
+        assert_eq!(mapper.find_empty_kernel_pml4_run(256), Ok(Some(256)));
+        assert_eq!(
+            mapper.find_empty_kernel_pml4_run(0),
+            Err(MapError::InvalidRange)
+        );
+        assert_eq!(
+            mapper.find_empty_kernel_pml4_run(257),
+            Err(MapError::InvalidRange)
+        );
+
+        mapper.memory.tables[1].entries[256] = PAGE_SIZE | PRESENT | WRITABLE;
+        assert_eq!(mapper.find_empty_kernel_pml4_run(1), Ok(Some(257)));
+        mapper.memory.tables[1].entries[300] = PAGE_SIZE | PRESENT | WRITABLE;
+        assert_eq!(mapper.find_empty_kernel_pml4_run(256), Ok(None));
+    }
+
+    #[test]
+    fn validates_pat_type_for_aliases_overlapping_a_physical_range() {
+        const DEFAULT_PAT: u64 = 0x0007_0406_0007_0406;
+        let mut mapper = mapper(true);
+        let virtual_base = 0x4000_0000;
+        let physical_base = 0x2000_0000;
+        mapper
+            .map_2m_with_pat_index(virtual_base, physical_base, PageFlags::KERNEL_READ_WRITE, 0)
+            .unwrap();
+        assert_eq!(
+            mapper.validate_physical_range_pat_type(
+                physical_base + PAGE_SIZE,
+                PAGE_SIZE,
+                4,
+                DEFAULT_PAT,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            mapper.validate_physical_range_pat_type(
+                physical_base + PAGE_SIZE,
+                PAGE_SIZE,
+                3,
+                DEFAULT_PAT,
+            ),
+            Err(MapError::CacheTypeConflict)
+        );
+        assert_eq!(
+            mapper.validate_physical_range_pat_type(physical_base, 0, 0, DEFAULT_PAT),
+            Err(MapError::InvalidRange)
+        );
+        assert_eq!(
+            mapper.validate_physical_range_pat_type(physical_base, PAGE_SIZE, 8, DEFAULT_PAT),
+            Err(MapError::InvalidFlags)
+        );
     }
 
     #[test]

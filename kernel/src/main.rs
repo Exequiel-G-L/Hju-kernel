@@ -329,6 +329,20 @@ fn activate_kernel_root(
         prepared.protect_range(start, end, flags)?;
     }
 
+    match boot_paging::cache_pat_msr() {
+        Ok(pat_msr) => match prepared.map_conventional_direct_map(info, pat_msr) {
+            Ok(base) => {
+                serial::write(b"physical direct map ready at: 0x");
+                serial::write_hex(base);
+                serial::write(b"\r\n");
+            }
+            Err(_) => serial::write(
+                b"physical direct map unavailable; continuing with firmware mappings\r\n",
+            ),
+        },
+        Err(_) => serial::write(b"physical direct map unavailable: IA32_PAT could not be read\r\n"),
+    }
+
     let source_root = prepared.source_root;
     let Some(info_end) = last_address(boot_info as u64, info.size as u64) else {
         return Err(MapError::InvalidRange);
@@ -339,8 +353,8 @@ fn activate_kernel_root(
     let Some(bitmap_end) = last_address(info.frame_bitmap_address, info.frame_bitmap_bytes) else {
         return Err(MapError::InvalidRange);
     };
-    let mut critical = [0u64; 31 + acpi::MAX_MADT_IO_APICS];
-    let mut critical_count = 30usize;
+    let mut critical = [0u64; 33 + acpi::MAX_MADT_IO_APICS];
+    let mut critical_count = 32usize;
     critical[0] = boot_info as u64;
     critical[1] = info_end;
     critical[2] = info.memory_map_address;
@@ -348,11 +362,11 @@ fn activate_kernel_root(
     critical[4] = info.frame_bitmap_address;
     critical[5] = bitmap_end;
     critical[6] = boot_paging::table_pool_address();
-    critical[7..9].copy_from_slice(&boot_paging::active_mapper_addresses());
-    critical[9] = _start as *const () as u64;
-    critical[10..26].copy_from_slice(&arch::table_addresses());
-    critical[26..28].copy_from_slice(&heap_addresses());
-    critical[28..30].copy_from_slice(&allocator_addresses());
+    critical[7..11].copy_from_slice(&boot_paging::active_mapper_addresses());
+    critical[11] = _start as *const () as u64;
+    critical[12..28].copy_from_slice(&arch::table_addresses());
+    critical[28..30].copy_from_slice(&heap_addresses());
+    critical[30..32].copy_from_slice(&allocator_addresses());
     match apic_startup {
         Some((state, address)) if state.mode != apic::ApicMode::X2Apic => {
             critical[critical_count] = address;

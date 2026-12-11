@@ -2,25 +2,166 @@
 use core::{
     arch::{asm, x86_64::__cpuid},
     ptr::NonNull,
+    sync::atomic::{AtomicU64, Ordering},
 };
+use egl_format::BootInfo;
 use egl_kernel::paging::{MapError, Mapper, PAGE_SIZE, PageIndices, PageTable, TableMemory};
-use egl_kernel::{paging::PageFlags, sync::SpinMutex};
+use egl_kernel::{memory, paging::PageFlags, sync::SpinMutex};
 
 const BOOTSTRAP_TABLE_COUNT: usize = 64;
+const PML4_SLOT_SIZE: u64 = 1 << 39;
 
 // The pool is inside the loaded kernel image, so the active UEFI mappings
 // already cover it. These frames remain reserved as LOADER_CODE after handoff.
 static mut BOOTSTRAP_TABLES: [PageTable; BOOTSTRAP_TABLE_COUNT] =
     [PageTable::zeroed(); BOOTSTRAP_TABLE_COUNT];
 static ACTIVE_MAPPER: SpinMutex<Option<Mapper<EarlyTableMemory>>> = SpinMutex::new(None);
+static ACTIVE_DIRECT_MAP_BASE: AtomicU64 = AtomicU64::new(0);
 
 pub struct PreparedRoot {
     mapper: Mapper<EarlyTableMemory>,
     pub source_root: u64,
     pub physical_bits: u8,
+    direct_map_base: Option<u64>,
 }
 
 impl PreparedRoot {
+    /// Map every UEFI ConventionalMemory range into an unused upper-half
+    /// virtual window at `base + physical_address`. Existing aliases are
+    /// checked against UEFI cache attributes before any direct-map leaf is
+    /// created. A failed attempt never publishes a usable direct-map base.
+    pub fn map_conventional_direct_map(
+        &mut self,
+        info: &BootInfo,
+        pat_msr: u64,
+    ) -> Result<u64, MapError> {
+        if self.direct_map_base.is_some() {
+            return Err(MapError::AlreadyMapped);
+        }
+        let summary = memory::summarize(info).map_err(map_memory_error)?;
+        let highest_physical_end = summary
+            .frame_count
+            .checked_mul(PAGE_SIZE)
+            .ok_or(MapError::InvalidMemoryMap)?;
+        if highest_physical_end == 0 {
+            return Err(MapError::InvalidMemoryMap);
+        }
+        // Four-level x86_64 paging has 128 TiB of canonical upper-half space.
+        if highest_physical_end > (1 << 47) {
+            return Err(MapError::NoVirtualAddressSpace);
+        }
+        let slot_count = usize::try_from(highest_physical_end.div_ceil(PML4_SLOT_SIZE))
+            .map_err(|_| MapError::NoVirtualAddressSpace)?;
+        let first_slot = self
+            .mapper
+            .find_empty_kernel_pml4_run(slot_count)?
+            .ok_or(MapError::NoVirtualAddressSpace)?;
+        let base = 0xffff_0000_0000_0000 | ((first_slot as u64) << 39);
+        let last_virtual = base
+            .checked_add(highest_physical_end - 1)
+            .ok_or(MapError::NoVirtualAddressSpace)?;
+        PageIndices::from_virtual(last_virtual).map_err(|_| MapError::NoVirtualAddressSpace)?;
+
+        let mut validation_error = None;
+        memory::for_each_conventional_range(info, |range| {
+            if validation_error.is_some() {
+                return Ok(());
+            }
+            let size = range
+                .end
+                .checked_sub(range.start)
+                .ok_or(memory::MapError::InvalidAddress)?;
+            let result = memory::pat_index_for_uefi_attributes(range.attributes, pat_msr)
+                .map_err(map_memory_error)
+                .and_then(|pat_index| {
+                    self.mapper.validate_physical_range_pat_type(
+                        range.start,
+                        size,
+                        pat_index,
+                        pat_msr,
+                    )
+                });
+            if let Err(error) = result {
+                validation_error = Some(error);
+            }
+            Ok(())
+        })
+        .map_err(map_memory_error)?;
+        if let Some(error) = validation_error {
+            return Err(error);
+        }
+
+        let flags = if self.mapper.nx_enabled() {
+            PageFlags::KERNEL_READ_WRITE_NO_EXECUTE
+        } else {
+            PageFlags::KERNEL_READ_WRITE
+        };
+        let supports_1g_pages = self.mapper.supports_1g_pages();
+        let mut mapping_error = None;
+        memory::for_each_conventional_range(info, |range| {
+            if mapping_error.is_some() {
+                return Ok(());
+            }
+            let pat_index = match memory::pat_index_for_uefi_attributes(range.attributes, pat_msr) {
+                Ok(index) => index,
+                Err(error) => return Err(error),
+            };
+            let mut physical = range.start;
+            while physical < range.end {
+                let remaining = range.end - physical;
+                let (leaf_size, result) = if supports_1g_pages
+                    && physical.is_multiple_of(1 << 30)
+                    && remaining >= 1 << 30
+                {
+                    (
+                        1 << 30,
+                        self.mapper.map_1g_with_pat_index(
+                            base + physical,
+                            physical,
+                            flags,
+                            pat_index,
+                        ),
+                    )
+                } else if physical.is_multiple_of(1 << 21) && remaining >= 1 << 21 {
+                    (
+                        1 << 21,
+                        self.mapper.map_2m_with_pat_index(
+                            base + physical,
+                            physical,
+                            flags,
+                            pat_index,
+                        ),
+                    )
+                } else {
+                    (
+                        PAGE_SIZE,
+                        self.mapper.map_4k_with_pat_index(
+                            base + physical,
+                            physical,
+                            flags,
+                            pat_index,
+                        ),
+                    )
+                };
+                if let Err(error) = result {
+                    mapping_error = Some(error);
+                    break;
+                }
+                physical = physical
+                    .checked_add(leaf_size)
+                    .ok_or(memory::MapError::InvalidAddress)?;
+            }
+            Ok(())
+        })
+        .map_err(map_memory_error)?;
+        if let Some(error) = mapping_error {
+            return Err(error);
+        }
+
+        self.direct_map_base = Some(base);
+        Ok(base)
+    }
+
     /// Ensure an identity mapping exists for one MMIO page and use the
     /// supplied UC PAT entry with supervisor read/write, non-executable access.
     /// This must run before `activate`; the caller must provide a PAT entry
@@ -138,6 +279,7 @@ impl PreparedRoot {
         unsafe {
             egl_kernel::paging::activate_root(root, self.physical_bits)?;
         }
+        ACTIVE_DIRECT_MAP_BASE.store(self.direct_map_base.unwrap_or(0), Ordering::Release);
         *active_mapper = Some(self.mapper);
         Ok(root)
     }
@@ -335,7 +477,15 @@ pub fn prepare_current_root(nx_enabled: bool) -> Result<PreparedRoot, MapError> 
         mapper,
         source_root,
         physical_bits,
+        direct_map_base: None,
     })
+}
+
+fn map_memory_error(error: memory::MapError) -> MapError {
+    match error {
+        memory::MapError::UnsupportedCacheType => MapError::UnsupportedCacheType,
+        _ => MapError::InvalidMemoryMap,
+    }
 }
 
 pub fn physical_address_bits() -> Result<u8, MapError> {
@@ -382,14 +532,42 @@ fn pat_msr() -> Result<u64, MapError> {
     Ok((u64::from(high) << 32) | u64::from(low))
 }
 
+/// Read the current IA32_PAT layout without changing it.
+pub fn cache_pat_msr() -> Result<u64, MapError> {
+    pat_msr()
+}
+
+/// Translate a physical address through the installed direct map.
+pub fn physical_to_virtual(physical_address: u64) -> Result<u64, MapError> {
+    let base = ACTIVE_DIRECT_MAP_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return Err(MapError::NoDirectMap);
+    }
+    let virtual_address = base
+        .checked_add(physical_address)
+        .ok_or(MapError::PhysicalAddressOutOfRange)?;
+    let translation = ACTIVE_MAPPER
+        .lock_irqsave()
+        .as_mut()
+        .ok_or(MapError::NoActiveRoot)?
+        .translate(virtual_address)?;
+    if translation.physical_address != physical_address {
+        return Err(MapError::NotMapped);
+    }
+    Ok(virtual_address)
+}
+
 pub fn table_pool_address() -> u64 {
     core::ptr::addr_of!(BOOTSTRAP_TABLES) as u64
 }
 
-pub fn active_mapper_addresses() -> [u64; 2] {
+pub fn active_mapper_addresses() -> [u64; 4] {
     let start = core::ptr::addr_of!(ACTIVE_MAPPER) as u64;
+    let direct_map_start = core::ptr::addr_of!(ACTIVE_DIRECT_MAP_BASE) as u64;
     [
         start,
         start + core::mem::size_of::<SpinMutex<Option<Mapper<EarlyTableMemory>>>>() as u64 - 1,
+        direct_map_start,
+        direct_map_start + core::mem::size_of::<AtomicU64>() as u64 - 1,
     ]
 }
