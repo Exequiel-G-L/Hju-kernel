@@ -16,6 +16,7 @@ use egl_kernel::ioapic::{
     unmask_redirection as unmask_io_apic_input,
 };
 use egl_kernel::smp::{self, TLB_SHOOTDOWN_VECTOR};
+use egl_kernel::syscall_abi::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 
 global_asm!(
     ".macro HJU_OUT",
@@ -315,6 +316,8 @@ struct TaskStateSegment {
 }
 
 const STACK_SIZE: usize = 16 * 1024;
+const _: () = assert!(USER_DATA_SELECTOR == 0x2b);
+const _: () = assert!(USER_CODE_SELECTOR == 0x33);
 #[repr(align(16))]
 struct CpuStack([u8; STACK_SIZE]);
 

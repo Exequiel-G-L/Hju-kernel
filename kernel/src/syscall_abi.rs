@@ -16,6 +16,9 @@ pub const SYS_ABI_VERSION: u64 = 0;
 /// paging mode (48-bit virtual addresses).
 pub const MAX_USER_ADDRESS: u64 = 0x0000_7fff_ffff_ffff;
 pub const MAX_SYSCALL_ERRNO: u16 = 4095;
+/// Ring-3 selectors in the kernel GDT: data slot 5 and code slot 6.
+pub const USER_DATA_SELECTOR: u16 = (5 << 3) | 3;
+pub const USER_CODE_SELECTOR: u16 = (6 << 3) | 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnknownSyscall(pub u64);
@@ -189,6 +192,18 @@ pub struct UserReturnState {
     pub rflags: u64,
 }
 
+/// Five-word IRETQ frame for entering a validated 64-bit ring-3 context.
+/// Place these fields in this exact order on the current kernel stack.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
+pub struct UserIretFrame {
+    pub instruction_pointer: u64,
+    pub code_segment: u64,
+    pub rflags: u64,
+    pub stack_pointer: u64,
+    pub stack_segment: u64,
+}
+
 const RFLAGS_FIXED_ONE: u64 = 1 << 1;
 const RFLAGS_USER_MUTABLE: u64 = (1 << 0)  // CF
     | (1 << 2)  // PF
@@ -205,6 +220,17 @@ const RFLAGS_USER_MUTABLE: u64 = (1 << 0)  // CF
 const RFLAGS_USER_ALLOWED: u64 = RFLAGS_FIXED_ONE | RFLAGS_USER_MUTABLE;
 
 impl UserReturnState {
+    pub fn iret_frame(self) -> Result<UserIretFrame, UserContextError> {
+        let state = self.validate()?;
+        Ok(UserIretFrame {
+            instruction_pointer: state.instruction_pointer,
+            code_segment: u64::from(USER_CODE_SELECTOR),
+            rflags: state.rflags,
+            stack_pointer: state.stack_pointer,
+            stack_segment: u64::from(USER_DATA_SELECTOR),
+        })
+    }
+
     pub fn validate(self) -> Result<Self, UserContextError> {
         if !is_user_address(self.instruction_pointer) {
             return Err(UserContextError::InstructionPointerOutsideUserRange);
@@ -295,6 +321,37 @@ mod tests {
         assert_eq!(last_byte.end_exclusive(), MAX_USER_ADDRESS + 1);
         assert!(last_byte.contains(MAX_USER_ADDRESS));
         assert!(!last_byte.contains(MAX_USER_ADDRESS + 1));
+    }
+
+    #[test]
+    fn user_iret_frame_has_the_expected_layout_and_ring3_selectors() {
+        assert_eq!(core::mem::size_of::<UserIretFrame>(), 40);
+        assert_eq!(core::mem::align_of::<UserIretFrame>(), 8);
+        assert_eq!(core::mem::offset_of!(UserIretFrame, instruction_pointer), 0);
+        assert_eq!(core::mem::offset_of!(UserIretFrame, code_segment), 8);
+        assert_eq!(core::mem::offset_of!(UserIretFrame, rflags), 16);
+        assert_eq!(core::mem::offset_of!(UserIretFrame, stack_pointer), 24);
+        assert_eq!(core::mem::offset_of!(UserIretFrame, stack_segment), 32);
+
+        let state = UserReturnState {
+            instruction_pointer: 0x400000,
+            stack_pointer: 0x700000,
+            rflags: RFLAGS_FIXED_ONE | (1 << 9),
+        };
+        let frame = state.iret_frame().unwrap();
+        assert_eq!(frame.instruction_pointer, state.instruction_pointer);
+        assert_eq!(frame.code_segment, 0x33);
+        assert_eq!(frame.rflags, state.rflags);
+        assert_eq!(frame.stack_pointer, state.stack_pointer);
+        assert_eq!(frame.stack_segment, 0x2b);
+        assert_eq!(
+            UserReturnState {
+                stack_pointer: 0,
+                ..state
+            }
+            .iret_frame(),
+            Err(UserContextError::StackPointerOutsideUserRange)
+        );
     }
 
     #[test]
