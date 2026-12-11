@@ -3,6 +3,9 @@
 //! User execution must preserve all enabled x87/SSE/AVX state. CPUID inputs
 //! stay explicit so selection can be validated without privileged instructions.
 
+use alloc::alloc::{alloc_zeroed, dealloc};
+use core::{alloc::Layout, ptr::NonNull, slice};
+
 pub const CPUID_FXSR: u32 = 1 << 24;
 pub const CPUID_XSAVE: u32 = 1 << 26;
 pub const CPUID_AVX: u32 = 1 << 28;
@@ -43,6 +46,70 @@ pub enum XstateError {
     UnsupportedRequestedState,
     AreaTooSmall,
     InvalidPlan,
+    AllocationFailed,
+}
+
+/// Owned, 64-byte-aligned storage initialized for the selected xstate format.
+/// A task can own one buffer; mutable Rust access requires an exclusive borrow.
+pub struct XstateBuffer {
+    pointer: NonNull<u8>,
+    layout: Layout,
+    plan: XstatePlan,
+}
+
+impl XstateBuffer {
+    pub fn new(plan: XstatePlan) -> Result<Self, XstateError> {
+        validate_plan(plan)?;
+        let layout = Layout::from_size_align(plan.area_size, 64)
+            .map_err(|_| XstateError::InvalidAreaSize)?;
+        // SAFETY: layout is valid and this allocation is exclusively owned.
+        let pointer =
+            NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(XstateError::AllocationFailed)?;
+        let mut buffer = Self {
+            pointer,
+            layout,
+            plan,
+        };
+        initialize_area(plan, buffer.as_mut_slice())?;
+        Ok(buffer)
+    }
+
+    pub const fn plan(&self) -> XstatePlan {
+        self.plan
+    }
+
+    pub const fn len(&self) -> usize {
+        self.layout.size()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.pointer.as_ptr()
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.pointer.as_ptr()
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: the allocation is live and shared access is immutable.
+        unsafe { slice::from_raw_parts(self.pointer.as_ptr(), self.layout.size()) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: &mut self uniquely borrows this allocation.
+        unsafe { slice::from_raw_parts_mut(self.pointer.as_ptr(), self.layout.size()) }
+    }
+}
+
+impl Drop for XstateBuffer {
+    fn drop(&mut self) {
+        // SAFETY: pointer and layout are the original live allocation.
+        unsafe { dealloc(self.pointer.as_ptr(), self.layout) };
+    }
 }
 
 /// Whether a processor can honor the kernel-wide state plan selected by the
@@ -106,17 +173,7 @@ pub fn plan(
 /// state. XSAVE uses a zeroed header (all components in init state); FXSAVE
 /// requires explicit x87 control-word and MXCSR defaults.
 pub fn initialize_area(plan: XstatePlan, area: &mut [u8]) -> Result<(), XstateError> {
-    match plan.mode {
-        SaveMode::Fxsave if plan.xcr0_mask != 0 || plan.area_size < FXSAVE_AREA_SIZE => {
-            return Err(XstateError::InvalidPlan);
-        }
-        SaveMode::Xsave
-            if !valid_xcr0_mask(plan.xcr0_mask) || plan.area_size < MIN_XSAVE_AREA_SIZE =>
-        {
-            return Err(XstateError::InvalidPlan);
-        }
-        _ => {}
-    }
+    validate_plan(plan)?;
     if area.len() < plan.area_size {
         return Err(XstateError::AreaTooSmall);
     }
@@ -127,6 +184,20 @@ pub fn initialize_area(plan: XstatePlan, area: &mut [u8]) -> Result<(), XstateEr
         area[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
     }
     Ok(())
+}
+
+fn validate_plan(plan: XstatePlan) -> Result<(), XstateError> {
+    match plan.mode {
+        SaveMode::Fxsave if plan.xcr0_mask != 0 || plan.area_size < FXSAVE_AREA_SIZE => {
+            Err(XstateError::InvalidPlan)
+        }
+        SaveMode::Xsave
+            if !valid_xcr0_mask(plan.xcr0_mask) || plan.area_size < MIN_XSAVE_AREA_SIZE =>
+        {
+            Err(XstateError::InvalidPlan)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn valid_xcr0_mask(mask: u64) -> bool {
@@ -317,6 +388,35 @@ mod tests {
                 Err(XstateError::InvalidPlan)
             );
             assert!(area.iter().all(|byte| *byte == 0xa5));
+        }
+    }
+
+    #[test]
+    fn owned_buffers_are_aligned_sized_and_initialized() {
+        for plan in [
+            XstatePlan {
+                mode: SaveMode::Fxsave,
+                xcr0_mask: 0,
+                area_size: FXSAVE_AREA_SIZE,
+            },
+            XstatePlan {
+                mode: SaveMode::Xsave,
+                xcr0_mask: XSTATE_LEGACY | XSTATE_AVX,
+                area_size: 832,
+            },
+        ] {
+            let buffer = XstateBuffer::new(plan).unwrap();
+            assert_eq!(buffer.plan(), plan);
+            assert_eq!(buffer.len(), plan.area_size);
+            assert!(!buffer.is_empty());
+            assert_eq!(buffer.as_ptr() as usize % 64, 0);
+            match plan.mode {
+                SaveMode::Fxsave => {
+                    assert_eq!(&buffer.as_slice()[..2], &0x037fu16.to_le_bytes());
+                    assert_eq!(&buffer.as_slice()[24..28], &0x1f80u32.to_le_bytes());
+                }
+                SaveMode::Xsave => assert!(buffer.as_slice().iter().all(|byte| *byte == 0)),
+            }
         }
     }
 }

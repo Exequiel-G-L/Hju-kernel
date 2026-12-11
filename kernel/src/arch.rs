@@ -20,7 +20,7 @@ use egl_kernel::ioapic::{
 };
 use egl_kernel::smp::{self, TLB_SHOOTDOWN_VECTOR};
 use egl_kernel::syscall_abi::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
-use egl_kernel::xstate::{self, SaveMode, XstatePlan};
+use egl_kernel::xstate::{self, SaveMode, XstateBuffer, XstatePlan};
 
 global_asm!(
     ".macro HJU_OUT",
@@ -355,7 +355,7 @@ struct CpuStack([u8; STACK_SIZE]);
 struct ApInterruptState {
     gdt: [u64; 7],
     tss: TaskStateSegment,
-    xstate_area: u64,
+    xstate_area: XstateBuffer,
     ring0_stack: CpuStack,
     double_fault_stack: CpuStack,
     nmi_stack: CpuStack,
@@ -594,8 +594,8 @@ pub fn init() {
     });
 }
 
-/// Reserve and initialize an AP's private GDT, TSS, ring-0 stack, and IST
-/// stacks. Call this on the BSP after the kernel heap is available and before
+/// Reserve and initialize an AP's private GDT, TSS, ring-0/IST stacks, and
+/// aligned xstate buffer. Call this on the BSP after heap setup and before
 /// sending INIT/SIPI to this CPU.
 pub fn prepare_application_processor(index: usize) -> Result<(), ApArchitectureError> {
     let slot = AP_INTERRUPT_STATES
@@ -605,20 +605,18 @@ pub fn prepare_application_processor(index: usize) -> Result<(), ApArchitectureE
         return Err(ApArchitectureError::AlreadyPrepared);
     }
     let xstate_plan = selected_xstate_plan().ok_or(ApArchitectureError::StateUnavailable)?;
-    let (xstate_area, xstate_layout) = allocate_xstate_area(xstate_plan)?;
+    let xstate_area = XstateBuffer::new(xstate_plan).map_err(map_xstate_error)?;
     let layout = Layout::new::<ApInterruptState>();
     // SAFETY: layout is valid for ApInterruptState and the allocation is
     // initialized before its address is published to any other CPU.
     let state = unsafe { alloc_zeroed(layout).cast::<ApInterruptState>() };
     if state.is_null() {
-        // SAFETY: the state allocation failed, so this area has no readers.
-        unsafe { dealloc(xstate_area, xstate_layout) };
         return Err(ApArchitectureError::AllocationFailed);
     }
-    // SAFETY: all-zero bytes are a valid initial state for integer fields and
-    // byte arrays in ApInterruptState; allocation avoids a large stack copy.
+    // SAFETY: the xstate owner is written before publication; zeroed table and
+    // stack storage is valid, and allocation avoids a large stack copy.
     unsafe {
-        (*state).xstate_area = xstate_area as u64;
+        core::ptr::addr_of_mut!((*state).xstate_area).write(xstate_area);
         initialize_cpu_tables(
             core::ptr::addr_of_mut!((*state).gdt).cast::<u64>(),
             core::ptr::addr_of_mut!((*state).tss),
@@ -636,7 +634,6 @@ pub fn prepare_application_processor(index: usize) -> Result<(), ApArchitectureE
         Err(_) => {
             // SAFETY: publication failed, so no other CPU can hold this pointer.
             unsafe {
-                dealloc(xstate_area, xstate_layout);
                 state.drop_in_place();
                 dealloc(state.cast::<u8>(), layout);
             }
@@ -652,16 +649,17 @@ pub fn prepare_bootstrap_xstate_area() -> Result<(), ApArchitectureError> {
         return Err(ApArchitectureError::AlreadyPrepared);
     }
     let plan = selected_xstate_plan().ok_or(ApArchitectureError::StateUnavailable)?;
-    let (area, layout) = allocate_xstate_area(plan)?;
+    let area = XstateBuffer::new(plan).map_err(map_xstate_error)?;
+    let pointer = area.as_ptr() as u64;
     BSP_XSTATE_AREA_SIZE.store(plan.area_size as u64, Ordering::Relaxed);
     if BSP_XSTATE_AREA_POINTER
-        .compare_exchange(0, area as u64, Ordering::Release, Ordering::Acquire)
+        .compare_exchange(0, pointer, Ordering::Release, Ordering::Acquire)
         .is_err()
     {
-        // SAFETY: another caller won publication, so this area is unused.
-        unsafe { dealloc(area, layout) };
         return Err(ApArchitectureError::AlreadyPrepared);
     }
+    // The BSP owns this area for the kernel's lifetime after publication.
+    core::mem::forget(area);
     Ok(())
 }
 
@@ -688,11 +686,11 @@ pub fn application_processor_xstate_area(
         return Err(ApArchitectureError::StateUnavailable);
     }
     let state = address as *const ApInterruptState;
-    // SAFETY: release publication owns this live per-CPU allocation.
-    let pointer = unsafe { core::ptr::addr_of!((*state).xstate_area).read() };
-    let size = selected_xstate_plan()
-        .ok_or(ApArchitectureError::StateUnavailable)?
-        .area_size;
+    // SAFETY: release publication owns this live per-CPU allocation, and its
+    // xstate owner remains immutable after publication.
+    let xstate_area = unsafe { &(*state).xstate_area };
+    let pointer = xstate_area.as_ptr() as u64;
+    let size = xstate_area.len();
     if pointer == 0 {
         return Err(ApArchitectureError::StateUnavailable);
     }
@@ -1773,22 +1771,11 @@ fn selected_xstate_plan() -> Option<XstatePlan> {
     })
 }
 
-fn allocate_xstate_area(plan: XstatePlan) -> Result<(*mut u8, Layout), ApArchitectureError> {
-    let layout = Layout::from_size_align(plan.area_size, 64)
-        .map_err(|_| ApArchitectureError::InvalidXstateArea)?;
-    // SAFETY: layout is valid and the returned block is exclusively owned.
-    let area = unsafe { alloc_zeroed(layout) };
-    if area.is_null() {
-        return Err(ApArchitectureError::AllocationFailed);
+fn map_xstate_error(error: xstate::XstateError) -> ApArchitectureError {
+    match error {
+        xstate::XstateError::AllocationFailed => ApArchitectureError::AllocationFailed,
+        _ => ApArchitectureError::InvalidXstateArea,
     }
-    // SAFETY: the allocated block is writable and contains layout.size bytes.
-    let bytes = unsafe { core::slice::from_raw_parts_mut(area, layout.size()) };
-    if xstate::initialize_area(plan, bytes).is_err() {
-        // SAFETY: initialization failed before this block was published.
-        unsafe { dealloc(area, layout) };
-        return Err(ApArchitectureError::InvalidXstateArea);
-    }
-    Ok((area, layout))
 }
 
 fn halt_current_cpu() -> ! {
