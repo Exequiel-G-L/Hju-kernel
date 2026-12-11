@@ -319,7 +319,7 @@ const STACK_SIZE: usize = 16 * 1024;
 struct CpuStack([u8; STACK_SIZE]);
 
 struct ApInterruptState {
-    gdt: [u64; 5],
+    gdt: [u64; 7],
     tss: TaskStateSegment,
     ring0_stack: CpuStack,
     double_fault_stack: CpuStack,
@@ -344,7 +344,7 @@ pub enum ApArchitectureError {
 static AP_INTERRUPT_STATES: [AtomicU64; smp::MAX_CPUS] =
     [const { AtomicU64::new(0) }; smp::MAX_CPUS];
 
-static mut GDT: [u64; 5] = [0; 5];
+static mut GDT: [u64; 7] = [0; 7];
 static mut IDT: [IdtGate; 256] = [IdtGate::EMPTY; 256];
 static mut TSS: TaskStateSegment = TaskStateSegment {
     reserved0: 0,
@@ -430,7 +430,7 @@ pub fn init() {
     NX_ENABLED.store(features.nx_enabled, Ordering::Release);
     unsafe { initialize_gdt_and_tss() };
     let gdtr = TablePointer {
-        limit: (size_of::<[u64; 5]>() - 1) as u16,
+        limit: (size_of::<[u64; 7]>() - 1) as u16,
         base: core::ptr::addr_of!(GDT) as u64,
     };
     // SAFETY: GDT remains static and the far return reloads CS with its code selector.
@@ -632,7 +632,7 @@ pub unsafe fn initialize_application_processor(index: usize) -> Result<(), ApArc
     // SAFETY: the AP owns this prepared descriptor state, and IF is clear.
     let gdt = unsafe { core::ptr::addr_of!((*state).gdt).cast::<u64>() };
     let gdtr = TablePointer {
-        limit: (size_of::<[u64; 5]>() - 1) as u16,
+        limit: (size_of::<[u64; 7]>() - 1) as u16,
         base: gdt as u64,
     };
     // SAFETY: the private GDT and TSS descriptor are initialized and permanent.
@@ -1421,7 +1421,7 @@ pub fn table_addresses() -> [u64; 18] {
     };
     [
         gdt,
-        gdt + size_of::<[u64; 5]>() as u64 - 1,
+        gdt + size_of::<[u64; 7]>() as u64 - 1,
         idt,
         idt + size_of::<[IdtGate; 256]>() as u64 - 1,
         tss,
@@ -1471,6 +1471,8 @@ unsafe fn initialize_cpu_tables(
         gdt.add(0).write(0);
         gdt.add(1).write(0x00AF_9A00_0000_FFFF);
         gdt.add(2).write(0x00CF_9200_0000_FFFF);
+        gdt.add(5).write(0x00CF_F200_0000_FFFF); // CPL 3 data, selector 0x2b
+        gdt.add(6).write(0x00AF_FA00_0000_FFFF); // CPL 3 code, selector 0x33
     }
     let mut tops = [0u64; 5];
     for (index, stack) in stacks.into_iter().enumerate() {
