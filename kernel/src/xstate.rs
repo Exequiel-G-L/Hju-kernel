@@ -39,6 +39,20 @@ pub enum XstateError {
     FxsaveUnavailable,
     MissingLegacyComponents,
     InvalidAreaSize,
+    UnsupportedRequestedState,
+}
+
+/// Whether a processor can honor the kernel-wide state plan selected by the
+/// bootstrap CPU. Area size is verified after setting XCR0 because component
+/// layout and enabled-area size are enumerated by each processor.
+pub fn supports(required: XstatePlan, candidate: XstatePlan) -> bool {
+    match required.mode {
+        SaveMode::Fxsave => true,
+        SaveMode::Xsave => {
+            candidate.mode == SaveMode::Xsave
+                && candidate.xcr0_mask & required.xcr0_mask == required.xcr0_mask
+        }
+    }
 }
 
 /// Select a user-state set from CPUID leaves 1, 7.0, and 0D.0.
@@ -154,6 +168,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(partial.xcr0_mask, XSTATE_LEGACY | XSTATE_AVX);
+
+        let no_avx512f = plan(
+            CPUID_XSAVE | CPUID_AVX,
+            CPUID_FXSR,
+            0,
+            XSTATE_LEGACY | XSTATE_AVX | XSTATE_AVX512,
+            2688,
+        )
+        .unwrap();
+        assert_eq!(no_avx512f.xcr0_mask, XSTATE_LEGACY | XSTATE_AVX);
+    }
+
+    #[test]
+    fn checks_ap_support_against_the_bootstrap_xstate_plan() {
+        let fxsave = XstatePlan {
+            mode: SaveMode::Fxsave,
+            xcr0_mask: 0,
+            area_size: FXSAVE_AREA_SIZE,
+        };
+        let avx = XstatePlan {
+            mode: SaveMode::Xsave,
+            xcr0_mask: XSTATE_LEGACY | XSTATE_AVX,
+            area_size: 832,
+        };
+        let avx512 = XstatePlan {
+            mode: SaveMode::Xsave,
+            xcr0_mask: XSTATE_LEGACY | XSTATE_AVX | XSTATE_AVX512,
+            area_size: 2688,
+        };
+        assert!(supports(fxsave, fxsave));
+        assert!(supports(fxsave, avx));
+        assert!(supports(avx, avx512));
+        assert!(!supports(avx512, avx));
+        assert!(!supports(avx, fxsave));
     }
 
     #[test]

@@ -2,7 +2,10 @@
 use alloc::alloc::{alloc_zeroed, dealloc};
 use core::{
     alloc::Layout,
-    arch::{asm, global_asm, x86_64::__cpuid},
+    arch::{
+        asm, global_asm,
+        x86_64::{__cpuid, __cpuid_count},
+    },
     mem::size_of,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
@@ -17,6 +20,7 @@ use egl_kernel::ioapic::{
 };
 use egl_kernel::smp::{self, TLB_SHOOTDOWN_VECTOR};
 use egl_kernel::syscall_abi::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
+use egl_kernel::xstate::{self, SaveMode, XstatePlan};
 
 global_asm!(
     ".macro HJU_OUT",
@@ -338,6 +342,7 @@ pub enum ApArchitectureError {
     AllocationFailed,
     StateUnavailable,
     IncompatibleNxSupport,
+    IncompatibleXstateSupport,
     InvalidTrampolineAddress,
     TrampolineTooLarge,
     KernelRootAbove4GiB,
@@ -346,6 +351,10 @@ pub enum ApArchitectureError {
 
 static AP_INTERRUPT_STATES: [AtomicU64; smp::MAX_CPUS] =
     [const { AtomicU64::new(0) }; smp::MAX_CPUS];
+static XSTATE_PLAN_READY: AtomicBool = AtomicBool::new(false);
+static XSTATE_PLAN_MODE: AtomicU8 = AtomicU8::new(0);
+static XSTATE_PLAN_MASK: AtomicU64 = AtomicU64::new(0);
+static XSTATE_PLAN_SIZE: AtomicU64 = AtomicU64::new(512);
 
 static mut GDT: [u64; 7] = [0; 7];
 static mut IDT: [IdtGate; 256] = [IdtGate::EMPTY; 256];
@@ -429,7 +438,14 @@ unsafe extern "C" {
 /// Exceptions fail-stop; external vectors count and acknowledge the Local APIC
 /// until device-specific handlers and routing are installed.
 pub fn init() {
-    let features = enable_cpu_protections();
+    let features = match enable_cpu_protections(None) {
+        Ok(features) => features,
+        Err(_) => {
+            crate::serial::write(b"CPU error: xstate configuration failed\r\n");
+            halt_current_cpu();
+        }
+    };
+    publish_xstate_plan(features.xstate_plan);
     NX_ENABLED.store(features.nx_enabled, Ordering::Release);
     unsafe { initialize_gdt_and_tss() };
     let gdtr = TablePointer {
@@ -541,6 +557,10 @@ pub fn init() {
     } else {
         crate::serial::write(b"CPU: CR0.WP enabled; NX unavailable\r\n");
     }
+    crate::serial::write(match features.xstate_plan.mode {
+        SaveMode::Fxsave => b"CPU: FXSAVE state path\r\n",
+        SaveMode::Xsave => b"CPU: XSAVE state path initialized\r\n",
+    });
 }
 
 /// Reserve and initialize an AP's private GDT, TSS, ring-0 stack, and IST
@@ -627,7 +647,9 @@ pub unsafe fn initialize_application_processor(index: usize) -> Result<(), ApArc
     if address == 0 {
         return Err(ApArchitectureError::StateUnavailable);
     }
-    let features = enable_cpu_protections();
+    let expected_xstate = selected_xstate_plan().ok_or(ApArchitectureError::StateUnavailable)?;
+    let features = enable_cpu_protections(Some(expected_xstate))
+        .map_err(|_| ApArchitectureError::IncompatibleXstateSupport)?;
     if NX_ENABLED.load(Ordering::Acquire) && !features.nx_enabled {
         return Err(ApArchitectureError::IncompatibleNxSupport);
     }
@@ -1511,10 +1533,13 @@ unsafe fn initialize_cpu_tables(
 
 struct CpuFeatures {
     nx_enabled: bool,
+    xstate_plan: XstatePlan,
 }
 
-/// Turn on supervisor protections and initialize the x86_64 FPU/SSE state.
-fn enable_cpu_protections() -> CpuFeatures {
+/// Turn on supervisor protections and negotiate the x86_64 extended state.
+fn enable_cpu_protections(
+    expected_xstate: Option<XstatePlan>,
+) -> Result<CpuFeatures, xstate::XstateError> {
     let max_extended = __cpuid(0x8000_0000).eax;
     let nx_supported = if max_extended >= 0x8000_0001 {
         __cpuid(0x8000_0001).edx & (1 << 20) != 0
@@ -1538,6 +1563,29 @@ fn enable_cpu_protections() -> CpuFeatures {
         }
     }
 
+    let max_basic = __cpuid(0).eax;
+    let leaf1 = __cpuid(1);
+    let leaf7_ebx = if max_basic >= 7 {
+        __cpuid_count(7, 0).ebx
+    } else {
+        0
+    };
+    let candidate_xstate = if leaf1.ecx & xstate::CPUID_XSAVE != 0 {
+        let leaf_d = __cpuid_count(0x0d, 0);
+        let supported = (u64::from(leaf_d.edx) << 32) | u64::from(leaf_d.eax);
+        xstate::plan(leaf1.ecx, leaf1.edx, leaf7_ebx, supported, leaf_d.ecx)?
+    } else {
+        xstate::plan(leaf1.ecx, leaf1.edx, leaf7_ebx, 0, 0)?
+    };
+    let xstate_plan = if let Some(expected) = expected_xstate {
+        if !xstate::supports(expected, candidate_xstate) {
+            return Err(xstate::XstateError::UnsupportedRequestedState);
+        }
+        expected
+    } else {
+        candidate_xstate
+    };
+
     let mut cr0: u64;
     // SAFETY: CR0.WP enforces read-only page permissions for supervisor code.
     unsafe {
@@ -1548,7 +1596,21 @@ fn enable_cpu_protections() -> CpuFeatures {
         let mut cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
         cr4 |= (1 << 9) | (1 << 10); // OSFXSR and OSXMMEXCPT
+        if xstate_plan.mode == SaveMode::Xsave {
+            cr4 |= 1 << 18; // OSXSAVE
+        } else {
+            cr4 &= !(1 << 18);
+        }
         asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+
+        if xstate_plan.mode == SaveMode::Xsave {
+            asm!(
+                "xsetbv",
+                in("ecx") 0u32,
+                in("eax") xstate_plan.xcr0_mask as u32,
+                in("edx") (xstate_plan.xcr0_mask >> 32) as u32,
+            );
+        }
 
         let initial_mxcsr = 0x1f80u32;
         asm!(
@@ -1558,7 +1620,51 @@ fn enable_cpu_protections() -> CpuFeatures {
             options(nostack)
         );
     }
-    CpuFeatures {
+
+    let xstate_plan = if xstate_plan.mode == SaveMode::Xsave {
+        let enabled_size = __cpuid_count(0x0d, 0).ebx as usize;
+        if enabled_size < 576 || enabled_size > xstate_plan.area_size {
+            return Err(xstate::XstateError::InvalidAreaSize);
+        }
+        XstatePlan {
+            area_size: enabled_size,
+            ..xstate_plan
+        }
+    } else {
+        xstate_plan
+    };
+    Ok(CpuFeatures {
         nx_enabled: nx_supported,
+        xstate_plan,
+    })
+}
+
+fn publish_xstate_plan(plan: XstatePlan) {
+    XSTATE_PLAN_MODE.store(u8::from(plan.mode == SaveMode::Xsave), Ordering::Relaxed);
+    XSTATE_PLAN_MASK.store(plan.xcr0_mask, Ordering::Relaxed);
+    XSTATE_PLAN_SIZE.store(plan.area_size as u64, Ordering::Relaxed);
+    XSTATE_PLAN_READY.store(true, Ordering::Release);
+}
+
+fn selected_xstate_plan() -> Option<XstatePlan> {
+    if !XSTATE_PLAN_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(XstatePlan {
+        mode: if XSTATE_PLAN_MODE.load(Ordering::Relaxed) == 0 {
+            SaveMode::Fxsave
+        } else {
+            SaveMode::Xsave
+        },
+        xcr0_mask: XSTATE_PLAN_MASK.load(Ordering::Relaxed),
+        area_size: usize::try_from(XSTATE_PLAN_SIZE.load(Ordering::Relaxed)).ok()?,
+    })
+}
+
+fn halt_current_cpu() -> ! {
+    // APIC may not be initialized yet, so fail-stop locally without an IPI.
+    unsafe { asm!("cli", options(nomem, nostack)) };
+    loop {
+        unsafe { asm!("hlt", options(nomem, nostack)) };
     }
 }
