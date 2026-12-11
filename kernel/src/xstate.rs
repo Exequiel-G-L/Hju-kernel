@@ -1,0 +1,170 @@
+//! Pure selection and sizing of per-thread x86 extended processor state.
+//!
+//! User execution must preserve all enabled x87/SSE/AVX state. CPUID inputs
+//! stay explicit so selection can be validated without privileged instructions.
+
+pub const CPUID_FXSR: u32 = 1 << 24;
+pub const CPUID_XSAVE: u32 = 1 << 26;
+pub const CPUID_AVX: u32 = 1 << 28;
+pub const CPUID_AVX512F: u32 = 1 << 16;
+
+pub const XSTATE_X87: u64 = 1 << 0;
+pub const XSTATE_SSE: u64 = 1 << 1;
+pub const XSTATE_AVX: u64 = 1 << 2;
+pub const XSTATE_AVX512_OPMASK: u64 = 1 << 5;
+pub const XSTATE_AVX512_ZMM_HI256: u64 = 1 << 6;
+pub const XSTATE_AVX512_HI16_ZMM: u64 = 1 << 7;
+const XSTATE_LEGACY: u64 = XSTATE_X87 | XSTATE_SSE;
+const XSTATE_AVX512: u64 = XSTATE_AVX512_OPMASK | XSTATE_AVX512_ZMM_HI256 | XSTATE_AVX512_HI16_ZMM;
+const FXSAVE_AREA_SIZE: usize = 512;
+const MIN_XSAVE_AREA_SIZE: usize = 576;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SaveMode {
+    Fxsave,
+    Xsave,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct XstatePlan {
+    pub mode: SaveMode,
+    /// State components to enable in XCR0; zero for legacy FXSAVE.
+    pub xcr0_mask: u64,
+    /// Buffer size before the required 64-byte alignment.
+    pub area_size: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum XstateError {
+    FxsaveUnavailable,
+    MissingLegacyComponents,
+    InvalidAreaSize,
+}
+
+/// Select a user-state set from CPUID leaves 1, 7.0, and 0D.0.
+/// `supported_xstate` is EDX:EAX from CPUID.0D.0. `maximum_area_size` is ECX
+/// from that leaf, the storage required for all user components supported by
+/// the CPU; it remains a safe size when this plan enables only a subset.
+pub fn plan(
+    cpuid1_ecx: u32,
+    cpuid1_edx: u32,
+    cpuid7_ebx: u32,
+    supported_xstate: u64,
+    maximum_area_size: u32,
+) -> Result<XstatePlan, XstateError> {
+    if cpuid1_edx & CPUID_FXSR == 0 {
+        return Err(XstateError::FxsaveUnavailable);
+    }
+    if cpuid1_ecx & CPUID_XSAVE == 0 {
+        return Ok(XstatePlan {
+            mode: SaveMode::Fxsave,
+            xcr0_mask: 0,
+            area_size: FXSAVE_AREA_SIZE,
+        });
+    }
+    if supported_xstate & XSTATE_LEGACY != XSTATE_LEGACY {
+        return Err(XstateError::MissingLegacyComponents);
+    }
+    let area_size = usize::try_from(maximum_area_size).map_err(|_| XstateError::InvalidAreaSize)?;
+    if area_size < MIN_XSAVE_AREA_SIZE {
+        return Err(XstateError::InvalidAreaSize);
+    }
+
+    let mut xcr0_mask = XSTATE_LEGACY;
+    let avx_available = cpuid1_ecx & CPUID_AVX != 0 && supported_xstate & XSTATE_AVX != 0;
+    if avx_available {
+        xcr0_mask |= XSTATE_AVX;
+        if cpuid7_ebx & CPUID_AVX512F != 0 && supported_xstate & XSTATE_AVX512 == XSTATE_AVX512 {
+            xcr0_mask |= XSTATE_AVX512;
+        }
+    }
+    Ok(XstatePlan {
+        mode: SaveMode::Xsave,
+        xcr0_mask,
+        area_size,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_fxsave_as_a_fallback_when_xsave_is_absent() {
+        assert_eq!(
+            plan(0, CPUID_FXSR, 0, 0, 0),
+            Ok(XstatePlan {
+                mode: SaveMode::Fxsave,
+                xcr0_mask: 0,
+                area_size: FXSAVE_AREA_SIZE,
+            })
+        );
+    }
+
+    #[test]
+    fn requires_fxsave_and_both_legacy_xstate_components() {
+        assert_eq!(plan(0, 0, 0, 0, 0), Err(XstateError::FxsaveUnavailable));
+        assert_eq!(
+            plan(CPUID_XSAVE, CPUID_FXSR, 0, XSTATE_X87, 832),
+            Err(XstateError::MissingLegacyComponents)
+        );
+    }
+
+    #[test]
+    fn enables_avx_only_when_the_cpu_and_xcr0_support_ymm_state() {
+        let selected = plan(
+            CPUID_XSAVE | CPUID_AVX,
+            CPUID_FXSR,
+            0,
+            XSTATE_LEGACY | XSTATE_AVX,
+            832,
+        )
+        .unwrap();
+        assert_eq!(selected.mode, SaveMode::Xsave);
+        assert_eq!(selected.xcr0_mask, XSTATE_LEGACY | XSTATE_AVX);
+        assert_eq!(selected.area_size, 832);
+
+        let no_ymm = plan(CPUID_XSAVE | CPUID_AVX, CPUID_FXSR, 0, XSTATE_LEGACY, 832).unwrap();
+        assert_eq!(no_ymm.xcr0_mask, XSTATE_LEGACY);
+        let no_cpu_avx = plan(CPUID_XSAVE, CPUID_FXSR, 0, XSTATE_LEGACY | XSTATE_AVX, 832).unwrap();
+        assert_eq!(no_cpu_avx.xcr0_mask, XSTATE_LEGACY);
+    }
+
+    #[test]
+    fn selects_avx512_only_with_feature_and_complete_state_components() {
+        let complete = plan(
+            CPUID_XSAVE | CPUID_AVX,
+            CPUID_FXSR,
+            CPUID_AVX512F,
+            XSTATE_LEGACY | XSTATE_AVX | XSTATE_AVX512,
+            2688,
+        )
+        .unwrap();
+        assert_eq!(
+            complete.xcr0_mask,
+            XSTATE_LEGACY | XSTATE_AVX | XSTATE_AVX512
+        );
+
+        let partial = plan(
+            CPUID_XSAVE | CPUID_AVX,
+            CPUID_FXSR,
+            CPUID_AVX512F,
+            XSTATE_LEGACY | XSTATE_AVX | XSTATE_AVX512_OPMASK,
+            2688,
+        )
+        .unwrap();
+        assert_eq!(partial.xcr0_mask, XSTATE_LEGACY | XSTATE_AVX);
+    }
+
+    #[test]
+    fn rejects_xsave_areas_smaller_than_the_architectural_header() {
+        assert_eq!(
+            plan(CPUID_XSAVE, CPUID_FXSR, 0, XSTATE_LEGACY, 575),
+            Err(XstateError::InvalidAreaSize)
+        );
+        assert_eq!(
+            plan(CPUID_XSAVE, CPUID_FXSR, 0, XSTATE_LEGACY, 0),
+            Err(XstateError::InvalidAreaSize)
+        );
+    }
+}
