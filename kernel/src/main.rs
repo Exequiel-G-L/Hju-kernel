@@ -11,6 +11,7 @@ use egl_format::{
 use egl_kernel::{
     acpi, apic, heap, memory,
     paging::{MapError, PAGE_SIZE, PageFlags},
+    smp,
     sync::SpinMutex,
 };
 
@@ -532,8 +533,8 @@ fn activate_kernel_root(
     let Some(bitmap_end) = last_address(info.frame_bitmap_address, info.frame_bitmap_bytes) else {
         return Err(MapError::InvalidRange);
     };
-    let mut critical = [0u64; 35 + acpi::MAX_MADT_IO_APICS];
-    let mut critical_count = 34usize;
+    let mut critical = [0u64; 37 + acpi::MAX_MADT_IO_APICS];
+    let mut critical_count = 36usize;
     critical[0] = boot_info as u64;
     critical[1] = info_end;
     critical[2] = info.memory_map_address;
@@ -546,6 +547,7 @@ fn activate_kernel_root(
     critical[12..28].copy_from_slice(&arch::table_addresses());
     critical[28..30].copy_from_slice(&heap_addresses());
     critical[30..34].copy_from_slice(&allocator_addresses());
+    critical[34..36].copy_from_slice(&smp_registry_addresses());
     match apic_startup {
         Some((state, address)) if state.mode != apic::ApicMode::X2Apic => {
             critical[critical_count] = address;
@@ -582,6 +584,20 @@ fn activate_kernel_root(
                 serial::write(b"; max LVT: ");
                 serial::write_u64(u64::from(version.max_lvt_entry));
                 serial::write(b"\r\n");
+                match smp::CPU_REGISTRY
+                    .initialize(&enabled_apic_ids[..enabled_apic_count], version.apic_id)
+                {
+                    Ok(()) => {
+                        serial::write(b"SMP inventory initialized; discovered CPUs: ");
+                        serial::write_u64(smp::CPU_REGISTRY.cpu_count() as u64);
+                        serial::write(b"; online: ");
+                        serial::write_u64(smp::CPU_REGISTRY.online_count() as u64);
+                        serial::write(b"\r\n");
+                    }
+                    Err(_) => {
+                        serial::write(b"SMP inventory rejected; AP startup remains disabled\r\n")
+                    }
+                }
             }
             Err(_) => serial::write(b"Local APIC initialization rejected or failed\r\n"),
         }
@@ -664,5 +680,13 @@ fn allocator_addresses() -> [u64; 4] {
         start + core::mem::size_of::<KernelGlobalAllocator>() as u64 - 1,
         growth_start,
         growth_start + core::mem::size_of::<SpinMutex<HeapGrowthState>>() as u64 - 1,
+    ]
+}
+
+fn smp_registry_addresses() -> [u64; 2] {
+    let start = core::ptr::addr_of!(smp::CPU_REGISTRY) as u64;
+    [
+        start,
+        start + core::mem::size_of::<smp::CpuRegistry>() as u64 - 1,
     ]
 }

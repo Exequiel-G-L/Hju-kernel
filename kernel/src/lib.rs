@@ -13,4 +13,5 @@ pub mod interrupts;
 pub mod ioapic;
 pub mod memory;
 pub mod paging;
+pub mod smp;
 pub mod sync;
