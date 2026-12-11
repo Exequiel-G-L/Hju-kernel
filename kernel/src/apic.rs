@@ -20,11 +20,80 @@ pub const APIC_REG_TASK_PRIORITY: u16 = 0x080;
 pub const APIC_REG_EOI: u16 = 0x0b0;
 pub const APIC_REG_SPURIOUS_VECTOR: u16 = 0x0f0;
 pub const APIC_REG_ERROR_STATUS: u16 = 0x280;
+pub const APIC_REG_ICR_LOW: u16 = 0x300;
+pub const APIC_REG_ICR_HIGH: u16 = 0x310;
 pub const APIC_REG_LVT_TIMER: u16 = 0x320;
 pub const APIC_REG_LVT_THERMAL: u16 = 0x330;
 pub const APIC_REG_LVT_PERFORMANCE: u16 = 0x340;
 pub const APIC_REG_LVT_ERROR: u16 = 0x370;
 pub const APIC_SPURIOUS_VECTOR: u8 = 0xff;
+pub const APIC_ICR_DELIVERY_STATUS: u32 = 1 << 12;
+const APIC_ICR_LEVEL_ASSERT: u32 = 1 << 14;
+const APIC_ICR_TRIGGER_LEVEL: u32 = 1 << 15;
+const APIC_ICR_SHORTHAND_SHIFT: u32 = 18;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IpiKind {
+    Fixed { vector: u8 },
+    Init,
+    Startup { vector: u8 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IpiTarget {
+    ApicId(u32),
+    AllExcludingSelf,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IpiCommand {
+    pub kind: IpiKind,
+    pub target: IpiTarget,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IpiEncodingError {
+    InvalidVector,
+    XApicDestinationOutOfRange,
+}
+
+/// Encode one physical-destination IPI for xAPIC's split ICR registers.
+pub fn encode_xapic_ipi(command: IpiCommand) -> Result<(u32, u32), IpiEncodingError> {
+    let low = encode_ipi_low(command)?;
+    let high = match command.target {
+        IpiTarget::ApicId(apic_id) if apic_id <= u32::from(u8::MAX) => apic_id << 24,
+        IpiTarget::ApicId(_) => return Err(IpiEncodingError::XApicDestinationOutOfRange),
+        IpiTarget::AllExcludingSelf => 0,
+    };
+    Ok((high, low))
+}
+
+/// Encode one physical-destination IPI for the x2APIC 64-bit ICR MSR.
+pub fn encode_x2apic_ipi(command: IpiCommand) -> Result<u64, IpiEncodingError> {
+    let low = u64::from(encode_ipi_low(command)?);
+    let destination = match command.target {
+        IpiTarget::ApicId(apic_id) => u64::from(apic_id) << 32,
+        IpiTarget::AllExcludingSelf => 0,
+    };
+    Ok(destination | low)
+}
+
+fn encode_ipi_low(command: IpiCommand) -> Result<u32, IpiEncodingError> {
+    let (vector, delivery, level, trigger) = match command.kind {
+        IpiKind::Fixed { vector } if vector >= 16 => (u32::from(vector), 0, 0, 0),
+        IpiKind::Fixed { .. } => return Err(IpiEncodingError::InvalidVector),
+        IpiKind::Init => (0, 5 << 8, APIC_ICR_LEVEL_ASSERT, APIC_ICR_TRIGGER_LEVEL),
+        IpiKind::Startup { vector } if vector != 0 => {
+            (u32::from(vector), 6 << 8, APIC_ICR_LEVEL_ASSERT, 0)
+        }
+        IpiKind::Startup { .. } => return Err(IpiEncodingError::InvalidVector),
+    };
+    let shorthand = match command.target {
+        IpiTarget::ApicId(_) => 0,
+        IpiTarget::AllExcludingSelf => 3 << APIC_ICR_SHORTHAND_SHIFT,
+    };
+    Ok(vector | delivery | level | trigger | shorthand)
+}
 
 const APIC_LVT_MASKED: u32 = 1 << 16;
 const APIC_SVR_SOFTWARE_ENABLE: u32 = 1 << 8;
@@ -220,8 +289,9 @@ mod tests {
     use super::{
         APIC_REG_ERROR_STATUS, APIC_REG_LVT_ERROR, APIC_REG_LVT_PERFORMANCE, APIC_REG_LVT_THERMAL,
         APIC_REG_LVT_TIMER, APIC_REG_SPURIOUS_VECTOR, APIC_REG_TASK_PRIORITY, APIC_REG_VERSION,
-        ApicCapabilities, ApicError, ApicInitError, ApicMode, ApicState, LocalApicRegisters,
-        decode_apic_state, initialize_local_apic, validate_madt_address,
+        ApicCapabilities, ApicError, ApicInitError, ApicMode, ApicState, IpiCommand,
+        IpiEncodingError, IpiKind, IpiTarget, LocalApicRegisters, decode_apic_state,
+        encode_x2apic_ipi, encode_xapic_ipi, initialize_local_apic, validate_madt_address,
     };
 
     const APIC: u32 = 1 << 9;
@@ -469,6 +539,57 @@ mod tests {
         assert_eq!(
             initialize_local_apic(&mut apic, 0xff),
             Err(ApicInitError::InvalidVersion)
+        );
+    }
+
+    #[test]
+    fn encodes_fixed_init_and_startup_ipis_for_both_apic_modes() {
+        let fixed = IpiCommand {
+            kind: IpiKind::Fixed { vector: 0xf1 },
+            target: IpiTarget::ApicId(0x2a),
+        };
+        assert_eq!(encode_xapic_ipi(fixed), Ok((0x2a00_0000, 0xf1)));
+        assert_eq!(encode_x2apic_ipi(fixed), Ok((0x2a_u64 << 32) | 0xf1));
+
+        let init = IpiCommand {
+            kind: IpiKind::Init,
+            target: IpiTarget::AllExcludingSelf,
+        };
+        assert_eq!(encode_xapic_ipi(init), Ok((0, 0x000c_c500)));
+        assert_eq!(encode_x2apic_ipi(init), Ok(0x000c_c500));
+
+        let startup = IpiCommand {
+            kind: IpiKind::Startup { vector: 8 },
+            target: IpiTarget::ApicId(0x1234_5678),
+        };
+        assert_eq!(
+            encode_x2apic_ipi(startup),
+            Ok((0x1234_5678_u64 << 32) | 0x0000_4608)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_ipi_vectors_and_unrepresentable_xapic_ids() {
+        assert_eq!(
+            encode_xapic_ipi(IpiCommand {
+                kind: IpiKind::Fixed { vector: 15 },
+                target: IpiTarget::ApicId(1),
+            }),
+            Err(IpiEncodingError::InvalidVector)
+        );
+        assert_eq!(
+            encode_x2apic_ipi(IpiCommand {
+                kind: IpiKind::Startup { vector: 0 },
+                target: IpiTarget::ApicId(1),
+            }),
+            Err(IpiEncodingError::InvalidVector)
+        );
+        assert_eq!(
+            encode_xapic_ipi(IpiCommand {
+                kind: IpiKind::Init,
+                target: IpiTarget::ApicId(256),
+            }),
+            Err(IpiEncodingError::XApicDestinationOutOfRange)
         );
     }
 }
