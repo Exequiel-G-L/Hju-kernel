@@ -138,13 +138,35 @@ global_asm!(
     "push r14",
     "push r15",
     "mov r12, rsp",
-    "and rsp, -16",
-    "sub rsp, 512",
-    "fxsave64 [rsp]",
+    "and rsp, -64",
+    "mov r13, qword ptr [rip + {xstate_plan_size}]",
+    "add r13, 63",
+    "and r13, -64",
+    "sub rsp, r13",
+    "mov r13, rsp",
+    "cmp byte ptr [rip + {xstate_plan_mode}], 0",
+    "jne .Lhju_interrupt_xsave",
+    "fxsave64 [r13]",
+    "jmp .Lhju_interrupt_xstate_saved",
+    ".Lhju_interrupt_xsave:",
+    "mov rax, qword ptr [rip + {xstate_plan_mask}]",
+    "mov rdx, rax",
+    "shr rdx, 32",
+    "xsave64 [r13]",
+    ".Lhju_interrupt_xstate_saved:",
     "mov rdi, qword ptr [r12 + 120]",
     "cld",
     "call hju_interrupt_dispatch",
-    "fxrstor64 [rsp]",
+    "cmp byte ptr [rip + {xstate_plan_mode}], 0",
+    "jne .Lhju_interrupt_xrstor",
+    "fxrstor64 [r13]",
+    "jmp .Lhju_interrupt_xstate_restored",
+    ".Lhju_interrupt_xrstor:",
+    "mov rax, qword ptr [rip + {xstate_plan_mask}]",
+    "mov rdx, rax",
+    "shr rdx, 32",
+    "xrstor64 [r13]",
+    ".Lhju_interrupt_xstate_restored:",
     "mov rsp, r12",
     "pop r15",
     "pop r14",
@@ -262,6 +284,9 @@ global_asm!(
     "2:",
     "hlt",
     "jmp 2b",
+    xstate_plan_mode = sym XSTATE_PLAN_MODE,
+    xstate_plan_mask = sym XSTATE_PLAN_MASK,
+    xstate_plan_size = sym XSTATE_PLAN_SIZE,
 );
 
 global_asm!(include_str!("ap_trampoline.S"));
@@ -320,6 +345,8 @@ struct TaskStateSegment {
 }
 
 const STACK_SIZE: usize = 16 * 1024;
+// Bound the xstate scratch area to half of the dedicated IRQ stack.
+const MAX_INTERRUPT_XSTATE_AREA_SIZE: usize = STACK_SIZE / 2;
 const _: () = assert!(USER_DATA_SELECTOR == 0x2b);
 const _: () = assert!(USER_CODE_SELECTOR == 0x33);
 #[repr(align(16))]
@@ -1705,7 +1732,10 @@ fn enable_cpu_protections(
 
     let xstate_plan = if xstate_plan.mode == SaveMode::Xsave {
         let enabled_size = __cpuid_count(0x0d, 0).ebx as usize;
-        if enabled_size < 576 || enabled_size > xstate_plan.area_size {
+        if enabled_size < 576
+            || enabled_size > xstate_plan.area_size
+            || enabled_size > MAX_INTERRUPT_XSTATE_AREA_SIZE
+        {
             return Err(xstate::XstateError::InvalidAreaSize);
         }
         XstatePlan {
