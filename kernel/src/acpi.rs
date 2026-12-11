@@ -40,6 +40,8 @@ pub enum AcpiError {
     DuplicateProcessor,
     TooManyIoApics,
     DuplicateIoApic,
+    TooManyInterruptOverrides,
+    DuplicateInterruptOverride,
 }
 
 /// Parse an RSDP from a bounded byte slice, validating both legacy and
@@ -418,6 +420,7 @@ impl<'a> Iterator for MadtEntries<'a> {
 
 pub const MAX_MADT_PROCESSORS: usize = 256;
 pub const MAX_MADT_IO_APICS: usize = 32;
+pub const MAX_MADT_INTERRUPT_OVERRIDES: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MadtProcessor {
@@ -453,6 +456,23 @@ impl MadtIoApic {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MadtInterruptOverride {
+    pub bus: u8,
+    pub source: u8,
+    pub global_interrupt: u32,
+    pub flags: u16,
+}
+
+impl MadtInterruptOverride {
+    const EMPTY: Self = Self {
+        bus: 0,
+        source: 0,
+        global_interrupt: 0,
+        flags: 0,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MadtSummary {
     pub local_apic_address: u64,
     pub flags: u32,
@@ -463,6 +483,8 @@ pub struct MadtSummary {
     pub io_apic_entries: [MadtIoApic; MAX_MADT_IO_APICS],
     pub io_apics: usize,
     pub io_sapics: usize,
+    pub interrupt_overrides: [MadtInterruptOverride; MAX_MADT_INTERRUPT_OVERRIDES],
+    pub interrupt_override_count: usize,
 }
 
 impl MadtSummary {
@@ -472,6 +494,12 @@ impl MadtSummary {
 
     pub fn io_apic_entries(&self) -> &[MadtIoApic] {
         &self.io_apic_entries[..self.io_apics.min(MAX_MADT_IO_APICS)]
+    }
+
+    pub fn interrupt_override_entries(&self) -> &[MadtInterruptOverride] {
+        &self.interrupt_overrides[..self
+            .interrupt_override_count
+            .min(MAX_MADT_INTERRUPT_OVERRIDES)]
     }
 }
 
@@ -519,6 +547,8 @@ pub fn find_madt<R: TableReader>(
             io_apic_entries: [MadtIoApic::EMPTY; MAX_MADT_IO_APICS],
             io_apics: 0,
             io_sapics: 0,
+            interrupt_overrides: [MadtInterruptOverride::EMPTY; MAX_MADT_INTERRUPT_OVERRIDES],
+            interrupt_override_count: 0,
         };
         for entry in madt.entries() {
             match entry? {
@@ -558,6 +588,20 @@ pub fn find_madt<R: TableReader>(
                         id: apic_id,
                         address,
                         global_interrupt_base,
+                    },
+                )?,
+                MadtEntry::InterruptSourceOverride {
+                    bus,
+                    source,
+                    global_interrupt,
+                    flags,
+                } => record_interrupt_override(
+                    &mut summary,
+                    MadtInterruptOverride {
+                        bus,
+                        source,
+                        global_interrupt,
+                        flags,
                     },
                 )?,
                 MadtEntry::IoSapic { .. } => summary.io_sapics += 1,
@@ -610,6 +654,23 @@ fn record_io_apic(summary: &mut MadtSummary, io_apic: MadtIoApic) -> Result<(), 
     }
     summary.io_apic_entries[summary.io_apics] = io_apic;
     summary.io_apics += 1;
+    Ok(())
+}
+
+fn record_interrupt_override(
+    summary: &mut MadtSummary,
+    interrupt_override: MadtInterruptOverride,
+) -> Result<(), AcpiError> {
+    if summary.interrupt_override_count == MAX_MADT_INTERRUPT_OVERRIDES {
+        return Err(AcpiError::TooManyInterruptOverrides);
+    }
+    if summary.interrupt_override_entries().iter().any(|existing| {
+        existing.bus == interrupt_override.bus && existing.source == interrupt_override.source
+    }) {
+        return Err(AcpiError::DuplicateInterruptOverride);
+    }
+    summary.interrupt_overrides[summary.interrupt_override_count] = interrupt_override;
+    summary.interrupt_override_count += 1;
     Ok(())
 }
 
@@ -968,6 +1029,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn discovers_and_bounds_interrupt_source_overrides() {
+        let summary = find_madt_with_interrupt_overrides(&[(0, 1, 1, 0), (0, 9, 20, 0x0f)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            summary.interrupt_override_entries(),
+            [
+                super::MadtInterruptOverride {
+                    bus: 0,
+                    source: 1,
+                    global_interrupt: 1,
+                    flags: 0,
+                },
+                super::MadtInterruptOverride {
+                    bus: 0,
+                    source: 9,
+                    global_interrupt: 20,
+                    flags: 0x0f,
+                },
+            ]
+        );
+        assert_eq!(
+            find_madt_with_interrupt_overrides(&[(0, 1, 1, 0), (0, 1, 2, 0)]),
+            Err(AcpiError::DuplicateInterruptOverride)
+        );
+
+        let too_many: Vec<_> = (0..=super::MAX_MADT_INTERRUPT_OVERRIDES)
+            .map(|source| (0, source as u8, source as u32, 0))
+            .collect();
+        assert_eq!(
+            find_madt_with_interrupt_overrides(&too_many),
+            Err(AcpiError::TooManyInterruptOverrides)
+        );
+    }
+
     fn find_madt_with_local_apics(
         processors: [(u8, u8); 2],
     ) -> Result<Option<super::MadtSummary>, AcpiError> {
@@ -1043,6 +1140,37 @@ mod tests {
             io_apic[4..8].copy_from_slice(&address.to_le_bytes());
             io_apic[8..12].copy_from_slice(&global_interrupt_base.to_le_bytes());
             body.extend_from_slice(&io_apic);
+        }
+        let madt = sdt(*b"APIC", &body);
+        let mut reader = FakeReader {
+            tables: vec![
+                (rsdp_address, rsdp.to_vec()),
+                (xsdt_address, xsdt),
+                (madt_address, madt),
+            ],
+        };
+        let root = read_rsdp(&mut reader, rsdp_address).unwrap();
+        find_madt(&mut reader, root)
+    }
+
+    fn find_madt_with_interrupt_overrides(
+        overrides: &[(u8, u8, u32, u16)],
+    ) -> Result<Option<super::MadtSummary>, AcpiError> {
+        let rsdp_address = 0x1000u64;
+        let xsdt_address = 0x2000u64;
+        let madt_address = 0x3000u64;
+        let rsdp = rsdp_v2(0, xsdt_address);
+        let xsdt = sdt(*b"XSDT", &madt_address.to_le_bytes());
+        let mut body = Vec::from([0u8; 8]);
+        body[..4].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        for &(bus, source, global_interrupt, flags) in overrides {
+            let mut entry = [0u8; 10];
+            entry[..2].copy_from_slice(&[2, 10]);
+            entry[2] = bus;
+            entry[3] = source;
+            entry[4..8].copy_from_slice(&global_interrupt.to_le_bytes());
+            entry[8..10].copy_from_slice(&flags.to_le_bytes());
+            body.extend_from_slice(&entry);
         }
         let madt = sdt(*b"APIC", &body);
         let mut reader = FakeReader {
