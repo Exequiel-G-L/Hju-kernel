@@ -84,9 +84,17 @@ pub fn find_uncacheable_pat_index(pat_msr: u64) -> Option<u8> {
 
 /// Find a PAT entry whose memory type is architectural write-back (type 6).
 pub fn find_write_back_pat_index(pat_msr: u64) -> Option<u8> {
+    find_pat_index_for_memory_type(pat_msr, 6)
+}
+
+/// Find a PAT entry by its architectural memory type encoding.
+pub fn find_pat_index_for_memory_type(pat_msr: u64, memory_type: u8) -> Option<u8> {
+    if !matches!(memory_type, 0 | 1 | 4 | 5 | 6 | 7) {
+        return None;
+    }
     (0..8).find_map(|index| {
-        let memory_type = (pat_msr >> (index * 8)) & 0xff;
-        (memory_type == 6).then_some(index as u8)
+        let entry_type = (pat_msr >> (index * 8)) & 0xff;
+        (entry_type == u64::from(memory_type)).then_some(index as u8)
     })
 }
 

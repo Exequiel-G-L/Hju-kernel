@@ -1,6 +1,9 @@
 //! Validation of the final UEFI memory map and setup of the physical allocator.
-use crate::frame_allocator::{FRAME_SIZE, FrameAllocator, FrameError};
 use crate::sync::SpinMutex;
+use crate::{
+    frame_allocator::{FRAME_SIZE, FrameAllocator, FrameError},
+    paging::find_pat_index_for_memory_type,
+};
 use core::ptr;
 use egl_format::{
     BOOT_INFO_HAS_FRAME_BITMAP, BOOT_INFO_HAS_MEMORY_MAP, BOOT_INFO_SIZE, BOOT_INFO_VERSION,
@@ -11,6 +14,13 @@ const UEFI_CONVENTIONAL_MEMORY: u32 = 7;
 const UEFI_ACPI_RECLAIM_MEMORY: u32 = 9;
 const UEFI_ACPI_NVS_MEMORY: u32 = 10;
 const UEFI_MEMORY_MAPPED_IO: u32 = 11;
+const UEFI_MEMORY_UC: u64 = 1 << 0;
+const UEFI_MEMORY_WC: u64 = 1 << 1;
+const UEFI_MEMORY_WT: u64 = 1 << 2;
+const UEFI_MEMORY_WB: u64 = 1 << 3;
+const UEFI_MEMORY_UCE: u64 = 1 << 4;
+const UEFI_CACHE_ATTRIBUTES: u64 =
+    UEFI_MEMORY_UC | UEFI_MEMORY_WC | UEFI_MEMORY_WT | UEFI_MEMORY_WB | UEFI_MEMORY_UCE;
 const MIN_DESCRIPTOR_SIZE: u64 = 40;
 const MAX_DESCRIPTOR_SIZE: u64 = 4096;
 const MAX_MAP_SIZE: u64 = 64 * 1024 * 1024;
@@ -47,6 +57,38 @@ pub struct PhysicalRange {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CachePolicy {
+    Uncacheable,
+    WriteCombining,
+    WriteThrough,
+    WriteBack,
+}
+
+/// Decode UEFI cacheability attributes, rejecting missing or contradictory
+/// cache policies instead of guessing a memory type.
+pub fn cache_policy_from_uefi_attributes(attributes: u64) -> Result<CachePolicy, MapError> {
+    match attributes & UEFI_CACHE_ATTRIBUTES {
+        UEFI_MEMORY_UC | UEFI_MEMORY_UCE => Ok(CachePolicy::Uncacheable),
+        UEFI_MEMORY_WC => Ok(CachePolicy::WriteCombining),
+        UEFI_MEMORY_WT => Ok(CachePolicy::WriteThrough),
+        UEFI_MEMORY_WB => Ok(CachePolicy::WriteBack),
+        _ => Err(MapError::UnsupportedCacheType),
+    }
+}
+
+/// Resolve a UEFI cache policy to an existing PAT entry without assuming the
+/// firmware's PAT layout or an index for any memory type.
+pub fn pat_index_for_uefi_attributes(attributes: u64, pat_msr: u64) -> Result<u8, MapError> {
+    let memory_type = match cache_policy_from_uefi_attributes(attributes)? {
+        CachePolicy::Uncacheable => 0,
+        CachePolicy::WriteCombining => 1,
+        CachePolicy::WriteThrough => 4,
+        CachePolicy::WriteBack => 6,
+    };
+    find_pat_index_for_memory_type(pat_msr, memory_type).ok_or(MapError::UnsupportedCacheType)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MapError {
     Missing,
     InvalidSize,
@@ -56,6 +98,7 @@ pub enum MapError {
     InvalidPhysicalWidth,
     AlreadyInitialized,
     AllocatorUnavailable,
+    UnsupportedCacheType,
     Overflow,
     FrameAllocator(FrameError),
 }
@@ -643,6 +686,51 @@ mod tests {
                 end: 5 * FRAME_SIZE,
                 attributes: 1 << 3,
             }]
+        );
+    }
+
+    #[test]
+    fn decodes_uefi_cache_policy_and_resolves_pat_index_without_guessing() {
+        const DEFAULT_PAT: u64 = 0x0007_0406_0007_0406;
+        assert_eq!(
+            cache_policy_from_uefi_attributes(UEFI_MEMORY_UC),
+            Ok(CachePolicy::Uncacheable)
+        );
+        assert_eq!(
+            cache_policy_from_uefi_attributes(UEFI_MEMORY_UCE),
+            Ok(CachePolicy::Uncacheable)
+        );
+        assert_eq!(
+            cache_policy_from_uefi_attributes(UEFI_MEMORY_WC),
+            Ok(CachePolicy::WriteCombining)
+        );
+        assert_eq!(
+            cache_policy_from_uefi_attributes(UEFI_MEMORY_WT),
+            Ok(CachePolicy::WriteThrough)
+        );
+        assert_eq!(
+            cache_policy_from_uefi_attributes(UEFI_MEMORY_WB | (1 << 14)),
+            Ok(CachePolicy::WriteBack)
+        );
+        assert_eq!(
+            pat_index_for_uefi_attributes(UEFI_MEMORY_WB, DEFAULT_PAT),
+            Ok(0)
+        );
+        assert_eq!(
+            pat_index_for_uefi_attributes(UEFI_MEMORY_UC, DEFAULT_PAT),
+            Ok(3)
+        );
+        assert_eq!(
+            pat_index_for_uefi_attributes(UEFI_MEMORY_WC, DEFAULT_PAT),
+            Err(MapError::UnsupportedCacheType)
+        );
+        assert_eq!(
+            cache_policy_from_uefi_attributes(0),
+            Err(MapError::UnsupportedCacheType)
+        );
+        assert_eq!(
+            cache_policy_from_uefi_attributes(UEFI_MEMORY_WB | UEFI_MEMORY_UC),
+            Err(MapError::UnsupportedCacheType)
         );
     }
 
