@@ -14,6 +14,7 @@ const UEFI_MEMORY_MAPPED_IO: u32 = 11;
 const MIN_DESCRIPTOR_SIZE: u64 = 40;
 const MAX_DESCRIPTOR_SIZE: u64 = 4096;
 const MAX_MAP_SIZE: u64 = 64 * 1024 * 1024;
+const MAX_NONOVERLAP_VALIDATION_DESCRIPTORS: usize = 4096;
 const WORD_BITS: u64 = u64::BITS as u64;
 const UEFI_MEMORY_DESCRIPTOR_VERSION: u32 = 1;
 
@@ -25,7 +26,7 @@ struct UefiMemoryDescriptor {
     physical_start: u64,
     _virtual_start: u64,
     pages: u64,
-    _attributes: u64,
+    attributes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,6 +34,16 @@ pub struct Summary {
     pub descriptors: usize,
     pub usable_bytes: u64,
     pub frame_count: u64,
+}
+
+/// A validated, half-open physical range from a UEFI ConventionalMemory
+/// descriptor. Its cache attributes are retained for constructing aliases
+/// without assuming a default memory type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PhysicalRange {
+    pub start: u64,
+    pub end: u64,
+    pub attributes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,6 +93,71 @@ pub fn summarize(info: &BootInfo) -> Result<Summary, MapError> {
         usable_bytes,
         frame_count: highest_conventional_end / FRAME_SIZE,
     })
+}
+
+/// Visit ConventionalMemory ranges after validating the complete UEFI map.
+/// Descriptors may appear in any order but must not overlap. Validation is
+/// bounded to avoid untrusted maps causing excessive quadratic work; malformed
+/// maps are rejected before the callback runs. A callback error can occur
+/// after earlier ranges were visited, so callers that mutate page tables must
+/// build into a private root and discard it if visitation fails.
+pub fn for_each_conventional_range(
+    info: &BootInfo,
+    mut visit: impl FnMut(PhysicalRange) -> Result<(), MapError>,
+) -> Result<(), MapError> {
+    summarize(info)?;
+    let (address, stride, count) = validated_map(info)?;
+    if count > MAX_NONOVERLAP_VALIDATION_DESCRIPTORS {
+        return Err(MapError::InvalidSize);
+    }
+
+    for left_index in 0..count {
+        let left = read_descriptor(address, stride, left_index)?;
+        let left_end = left
+            .physical_start
+            .checked_add(
+                left.pages
+                    .checked_mul(FRAME_SIZE)
+                    .ok_or(MapError::Overflow)?,
+            )
+            .ok_or(MapError::Overflow)?;
+        for right_index in left_index + 1..count {
+            let right = read_descriptor(address, stride, right_index)?;
+            let right_end = right
+                .physical_start
+                .checked_add(
+                    right
+                        .pages
+                        .checked_mul(FRAME_SIZE)
+                        .ok_or(MapError::Overflow)?,
+                )
+                .ok_or(MapError::Overflow)?;
+            if left.physical_start < right_end && right.physical_start < left_end {
+                return Err(MapError::InvalidDescriptor);
+            }
+        }
+    }
+
+    for index in 0..count {
+        let descriptor = read_descriptor(address, stride, index)?;
+        if descriptor.kind != UEFI_CONVENTIONAL_MEMORY {
+            continue;
+        }
+        let size = descriptor
+            .pages
+            .checked_mul(FRAME_SIZE)
+            .ok_or(MapError::Overflow)?;
+        let end = descriptor
+            .physical_start
+            .checked_add(size)
+            .ok_or(MapError::Overflow)?;
+        visit(PhysicalRange {
+            start: descriptor.physical_start,
+            end,
+            attributes: descriptor.attributes,
+        })?;
+    }
+    Ok(())
 }
 
 /// Check that a byte range is covered by firmware-reserved descriptors rather
@@ -520,6 +596,131 @@ mod tests {
         let mut allocator = unsafe { initialize_frame_allocator(&info, 48) }.unwrap();
         assert_eq!(allocator.available_frames(), 15);
         assert_eq!(allocator.allocate_frame(), Some(FRAME_SIZE));
+    }
+
+    #[test]
+    fn enumerates_validated_conventional_ranges_with_cache_attributes() {
+        let descriptors = [
+            TestDescriptor {
+                kind: 2, // LoaderData remains reserved but ordered before RAM.
+                _padding: 0,
+                physical_start: 0,
+                virtual_start: 0,
+                pages: 1,
+                attributes: 0,
+            },
+            TestDescriptor {
+                kind: UEFI_CONVENTIONAL_MEMORY,
+                _padding: 0,
+                physical_start: FRAME_SIZE,
+                virtual_start: 0,
+                pages: 4,
+                attributes: 1 << 3, // EFI_MEMORY_WB
+            },
+            TestDescriptor {
+                kind: UEFI_MEMORY_MAPPED_IO,
+                _padding: 0,
+                physical_start: 5 * FRAME_SIZE,
+                virtual_start: 0,
+                pages: 2,
+                attributes: 1,
+            },
+        ];
+        let mut info = boot_info(&descriptors[0], 0x8000);
+        info.memory_map_size = core::mem::size_of_val(&descriptors) as u64;
+        let mut ranges = std::vec::Vec::new();
+
+        for_each_conventional_range(&info, |range| {
+            ranges.push(range);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            ranges,
+            [PhysicalRange {
+                start: FRAME_SIZE,
+                end: 5 * FRAME_SIZE,
+                attributes: 1 << 3,
+            }]
+        );
+    }
+
+    #[test]
+    fn accepts_unsorted_nonoverlapping_maps_and_rejects_overlaps_before_visiting() {
+        let conventional = TestDescriptor {
+            kind: UEFI_CONVENTIONAL_MEMORY,
+            _padding: 0,
+            physical_start: 0x5000,
+            virtual_start: 0,
+            pages: 2,
+            attributes: 1 << 3,
+        };
+        let reserved = TestDescriptor {
+            kind: 2,
+            _padding: 0,
+            physical_start: 0x1000,
+            virtual_start: 0,
+            pages: 4,
+            attributes: 0,
+        };
+        let unsorted = [conventional, reserved];
+        let mut info = boot_info(&unsorted[0], 0x8000);
+        info.memory_map_size = core::mem::size_of_val(&unsorted) as u64;
+        let mut ranges = std::vec::Vec::new();
+        assert_eq!(
+            for_each_conventional_range(&info, |range| {
+                ranges.push(range);
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(ranges[0].start, 0x5000);
+        assert_eq!(ranges[0].end, 0x7000);
+
+        let overlapping_conventional = TestDescriptor {
+            physical_start: 0x2000,
+            pages: 2,
+            ..conventional
+        };
+        let overlapping = [reserved, overlapping_conventional];
+        let mut info = boot_info(&overlapping[0], 0x8000);
+        info.memory_map_size = core::mem::size_of_val(&overlapping) as u64;
+        let mut visited = false;
+        assert_eq!(
+            for_each_conventional_range(&info, |_| {
+                visited = true;
+                Ok(())
+            }),
+            Err(MapError::InvalidDescriptor)
+        );
+        assert!(!visited);
+    }
+
+    #[test]
+    fn caps_pairwise_memory_map_validation_work() {
+        let descriptors: std::vec::Vec<_> = (0..=MAX_NONOVERLAP_VALIDATION_DESCRIPTORS)
+            .map(|index| TestDescriptor {
+                kind: 2,
+                _padding: 0,
+                physical_start: index as u64 * 2 * FRAME_SIZE,
+                virtual_start: 0,
+                pages: 1,
+                attributes: 0,
+            })
+            .collect();
+        let mut info = boot_info(&descriptors[0], 0x8000);
+        info.memory_map_size = core::mem::size_of_val(descriptors.as_slice()) as u64;
+        let mut visited = false;
+
+        assert_eq!(
+            for_each_conventional_range(&info, |_| {
+                visited = true;
+                Ok(())
+            }),
+            Err(MapError::InvalidSize)
+        );
+        assert!(!visited);
     }
 
     #[test]
