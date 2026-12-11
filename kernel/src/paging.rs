@@ -258,6 +258,12 @@ impl<M: TableMemory> Mapper<M> {
         self.one_gib_pages
     }
 
+    /// Access the table-frame provider for post-activation setup. The caller
+    /// must preserve the provider's `TableMemory` safety contract.
+    pub fn table_memory_mut(&mut self) -> &mut M {
+        &mut self.memory
+    }
+
     /// Find a consecutive free run of upper-half PML4 slots. The returned
     /// slots contain no present or software-marked entries and exclude every
     /// recursive mapping, so they can be reserved for a direct physical map.

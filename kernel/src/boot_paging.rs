@@ -9,6 +9,7 @@ use egl_kernel::paging::{MapError, Mapper, PAGE_SIZE, PageIndices, PageTable, Ta
 use egl_kernel::{memory, paging::PageFlags, sync::SpinMutex};
 
 const BOOTSTRAP_TABLE_COUNT: usize = 64;
+const MAX_DYNAMIC_TABLE_FRAMES: usize = 512;
 const PML4_SLOT_SIZE: u64 = 1 << 39;
 
 // The pool is inside the loaded kernel image, so the active UEFI mappings
@@ -274,12 +275,16 @@ impl PreparedRoot {
             }
         }
         let root = self.mapper.root_frame();
+        let direct_map_base = self.direct_map_base;
         // SAFETY: the root is a complete clone of the live four-level tree;
         // all critical current addresses were confirmed mapped above.
         unsafe {
             egl_kernel::paging::activate_root(root, self.physical_bits)?;
         }
-        ACTIVE_DIRECT_MAP_BASE.store(self.direct_map_base.unwrap_or(0), Ordering::Release);
+        if let Some(base) = direct_map_base {
+            self.mapper.table_memory_mut().enable_dynamic_frames(base);
+        }
+        ACTIVE_DIRECT_MAP_BASE.store(direct_map_base.unwrap_or(0), Ordering::Release);
         *active_mapper = Some(self.mapper);
         Ok(root)
     }
@@ -411,17 +416,50 @@ pub fn translate(virtual_address: u64) -> Result<u64, MapError> {
 
 struct EarlyTableMemory {
     next: usize,
+    dynamic_frames: [u64; MAX_DYNAMIC_TABLE_FRAMES],
+    dynamic_count: usize,
+    direct_map_base: Option<u64>,
+}
+
+impl EarlyTableMemory {
+    fn new() -> Self {
+        Self {
+            next: 0,
+            dynamic_frames: [0; MAX_DYNAMIC_TABLE_FRAMES],
+            dynamic_count: 0,
+            direct_map_base: None,
+        }
+    }
+
+    fn enable_dynamic_frames(&mut self, base: u64) {
+        self.direct_map_base = Some(base);
+    }
 }
 
 unsafe impl TableMemory for EarlyTableMemory {
     fn allocate_table_frame(&mut self) -> Option<u64> {
-        if self.next == BOOTSTRAP_TABLE_COUNT {
+        if self.next < BOOTSTRAP_TABLE_COUNT {
+            let pool = core::ptr::addr_of_mut!(BOOTSTRAP_TABLES).cast::<PageTable>();
+            // SAFETY: the index is bounded by the static pool length.
+            let frame = unsafe { pool.add(self.next) } as u64;
+            self.next += 1;
+            return Some(frame);
+        }
+
+        let base = self.direct_map_base?;
+        if self.dynamic_count == MAX_DYNAMIC_TABLE_FRAMES {
             return None;
         }
-        let pool = core::ptr::addr_of_mut!(BOOTSTRAP_TABLES).cast::<PageTable>();
-        // SAFETY: the index is bounded by the static pool length.
-        let frame = unsafe { pool.add(self.next) } as u64;
-        self.next += 1;
+        let frame = memory::allocate_frame().ok()??;
+        let virtual_address = base.checked_add(frame);
+        if !frame.is_multiple_of(PAGE_SIZE)
+            || virtual_address.is_none_or(|address| PageIndices::from_virtual(address).is_err())
+        {
+            let _ = memory::free_frame(frame);
+            return None;
+        }
+        self.dynamic_frames[self.dynamic_count] = frame;
+        self.dynamic_count += 1;
         Some(frame)
     }
 
@@ -435,6 +473,10 @@ unsafe impl TableMemory for EarlyTableMemory {
         let pointer = if (start..end).contains(&frame) {
             // SAFETY: range check proves this indexes one of the reserved pool frames.
             unsafe { pool.add(((frame - start) / PAGE_SIZE) as usize) }
+        } else if self.dynamic_frames[..self.dynamic_count].contains(&frame) {
+            let virtual_address = self.direct_map_base?.checked_add(frame)?;
+            PageIndices::from_virtual(virtual_address).ok()?;
+            virtual_address as *mut PageTable
         } else {
             // SAFETY: only the current UEFI root is accessed externally in this
             // phase; x86_64 UEFI exposes its page-table frame in the active map.
@@ -470,7 +512,7 @@ pub fn prepare_current_root(nx_enabled: bool) -> Result<PreparedRoot, MapError> 
             source_root,
             physical_bits,
             nx_enabled,
-            EarlyTableMemory { next: 0 },
+            EarlyTableMemory::new(),
         )?
     };
     Ok(PreparedRoot {
