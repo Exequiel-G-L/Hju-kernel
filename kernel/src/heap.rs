@@ -7,6 +7,7 @@ use core::{
 };
 
 pub const BOOT_HEAP_SIZE: usize = 2 * 1024 * 1024;
+const MAX_HEAP_REGIONS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HeapError {
@@ -27,10 +28,20 @@ struct AllocationHeader {
     block_size: usize,
 }
 
-pub struct Heap {
-    free_head: *mut FreeBlock,
+#[derive(Clone, Copy)]
+struct HeapRegion {
     start: usize,
     end: usize,
+}
+
+impl HeapRegion {
+    const EMPTY: Self = Self { start: 0, end: 0 };
+}
+
+pub struct Heap {
+    free_head: *mut FreeBlock,
+    regions: [HeapRegion; MAX_HEAP_REGIONS],
+    region_count: usize,
 }
 
 // SAFETY: the heap's raw pointers reference only its owned memory region;
@@ -41,8 +52,8 @@ impl Heap {
     pub const fn empty() -> Self {
         Self {
             free_head: null_mut(),
-            start: 0,
-            end: 0,
+            regions: [HeapRegion::EMPTY; MAX_HEAP_REGIONS],
+            region_count: 0,
         }
     }
 
@@ -52,9 +63,20 @@ impl Heap {
     /// `start..start + size` must remain writable and reserved for this heap
     /// for its entire lifetime and must not alias another allocator.
     pub unsafe fn initialize(&mut self, start: *mut u8, size: usize) -> Result<(), HeapError> {
-        if !self.free_head.is_null() || self.start != 0 || self.end != 0 {
+        if self.region_count != 0 {
             return Err(HeapError::AlreadyInitialized);
         }
+        // SAFETY: this forwards the caller's exclusive stable region contract.
+        unsafe { self.add_region(start, size) }
+    }
+
+    /// Add another exclusively owned, writable, stable region to this heap.
+    /// Adjacent virtual regions are merged; disjoint regions remain separate.
+    ///
+    /// # Safety
+    /// `start..start + size` must remain writable, exclusively reserved for
+    /// this heap, and mapped for the entire lifetime of the heap.
+    pub unsafe fn add_region(&mut self, start: *mut u8, size: usize) -> Result<(), HeapError> {
         let raw_start = start as usize;
         if raw_start == 0 {
             return Err(HeapError::InvalidRegion);
@@ -70,18 +92,60 @@ impl Heap {
             return Err(HeapError::InvalidRegion);
         }
 
-        self.start = aligned_start;
-        self.end = aligned_end;
-        self.free_head = aligned_start as *mut FreeBlock;
-        // SAFETY: the caller supplied a writable, aligned region large enough
-        // to hold a `FreeBlock`; this initialization is performed only once.
-        unsafe {
-            self.free_head.write(FreeBlock {
-                size: usable_size,
-                next: null_mut(),
-            });
+        for region in &self.regions[..self.region_count] {
+            if aligned_start < region.end && region.start < aligned_end {
+                return Err(HeapError::InvalidRegion);
+            }
         }
+        let mut merged_start = aligned_start;
+        let mut merged_end = aligned_end;
+        let mut index = 0;
+        while index < self.region_count {
+            let region = self.regions[index];
+            if region.end == merged_start || region.start == merged_end {
+                merged_start = merged_start.min(region.start);
+                merged_end = merged_end.max(region.end);
+                self.remove_region(index);
+                index = 0;
+            } else {
+                index += 1;
+            }
+        }
+        if self.region_count == MAX_HEAP_REGIONS {
+            return Err(HeapError::Overflow);
+        }
+        self.insert_region(HeapRegion {
+            start: merged_start,
+            end: merged_end,
+        });
+        // SAFETY: the new region is aligned, large enough, and does not
+        // overlap any existing heap region.
+        unsafe { self.insert_free_block(aligned_start, aligned_end - aligned_start) };
         Ok(())
+    }
+
+    fn insert_region(&mut self, region: HeapRegion) {
+        let mut index = self.region_count;
+        while index > 0 && self.regions[index - 1].start > region.start {
+            self.regions[index] = self.regions[index - 1];
+            index -= 1;
+        }
+        self.regions[index] = region;
+        self.region_count += 1;
+    }
+
+    fn remove_region(&mut self, index: usize) {
+        for current in index..self.region_count - 1 {
+            self.regions[current] = self.regions[current + 1];
+        }
+        self.region_count -= 1;
+        self.regions[self.region_count] = HeapRegion::EMPTY;
+    }
+
+    fn contains_region(&self, start: usize, end: usize) -> bool {
+        self.regions[..self.region_count]
+            .iter()
+            .any(|region| region.start <= start && end <= region.end)
     }
 
     fn allocate(&mut self, layout: Layout) -> *mut u8 {
@@ -188,8 +252,7 @@ impl Heap {
         let Some(block_end) = block_start.checked_add(header.block_size) else {
             return;
         };
-        if block_start < self.start
-            || block_end > self.end
+        if !self.contains_region(block_start, block_end)
             || header.block_size < size_of::<FreeBlock>()
             || !block_start.is_multiple_of(align_of::<FreeBlock>())
         {
@@ -280,6 +343,15 @@ impl LockedHeap {
     pub unsafe fn initialize(&self, start: *mut u8, size: usize) -> Result<(), HeapError> {
         // SAFETY: the caller provides the exclusive stable backing region.
         unsafe { self.0.lock_irqsave().initialize(start, size) }
+    }
+
+    /// Add a newly mapped region to the global heap.
+    ///
+    /// # Safety
+    /// The region must remain mapped, writable, exclusively owned, and stable.
+    pub unsafe fn add_region(&self, start: *mut u8, size: usize) -> Result<(), HeapError> {
+        // SAFETY: the caller provides the exclusive stable region contract.
+        unsafe { self.0.lock_irqsave().add_region(start, size) }
     }
 }
 
@@ -453,5 +525,52 @@ mod tests {
         // the allocator must reject it before touching the memory.
         let result = unsafe { heap.initialize(memory.0.as_mut_ptr(), memory.0.len()) };
         assert_eq!(result, Err(HeapError::AlreadyInitialized));
+    }
+
+    #[test]
+    fn allocates_and_frees_across_separate_heap_regions() {
+        const FIRST_REGION_SIZE: usize = 8 * 1024;
+        const SECOND_REGION_SIZE: usize = 16 * 1024;
+        let mut memory = TestMemory([0; TEST_HEAP_SIZE]);
+        let mut heap = Heap::empty();
+        let first = memory.0.as_mut_ptr();
+        let second = unsafe { first.add(32 * 1024) };
+        // SAFETY: both extents are aligned, disjoint slices of the live test
+        // buffer and remain exclusively owned by this heap.
+        unsafe {
+            heap.initialize(first, FIRST_REGION_SIZE).unwrap();
+            heap.add_region(second, SECOND_REGION_SIZE).unwrap();
+        }
+        let initial_free = heap.free_bytes();
+        let layout = Layout::from_size_align(12 * 1024, 16).unwrap();
+        let allocation = heap.allocate(layout);
+        assert!(!allocation.is_null());
+        assert!(
+            (second as usize..second as usize + SECOND_REGION_SIZE)
+                .contains(&(allocation as usize))
+        );
+
+        // SAFETY: `allocation` is a live block returned above.
+        unsafe { heap.deallocate(allocation) };
+        assert_eq!(heap.free_bytes(), initial_free);
+    }
+
+    #[test]
+    fn merges_adjacent_regions_and_rejects_overlapping_regions() {
+        const HALF: usize = TEST_HEAP_SIZE / 2;
+        let mut memory = TestMemory([0; TEST_HEAP_SIZE]);
+        let mut heap = Heap::empty();
+        let start = memory.0.as_mut_ptr();
+        let middle = unsafe { start.add(HALF) };
+        // SAFETY: these extents are disjoint halves of the live test buffer.
+        unsafe {
+            heap.initialize(start, HALF).unwrap();
+            heap.add_region(middle, HALF).unwrap();
+            assert_eq!(heap.add_region(start, HALF), Err(HeapError::InvalidRegion));
+        }
+        assert_eq!(heap.region_count, 1);
+        assert_eq!(heap.free_bytes(), TEST_HEAP_SIZE);
+        let layout = Layout::from_size_align(TEST_HEAP_SIZE - 256, 16).unwrap();
+        assert!(!heap.allocate(layout).is_null());
     }
 }
