@@ -27,6 +27,10 @@ pub enum IoApicInitError {
     UnsupportedRedirectionCount,
     InvalidRedirectionIndex,
     InvalidRedirectionValue,
+    HandlerNotRegistered,
+    LocalApicUnavailable,
+    RedirectionAlreadyUnmasked,
+    RedirectionVectorMismatch,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,12 +116,69 @@ pub fn program_masked_redirection<R: IoApicRegisters>(
     Ok(())
 }
 
+/// Unmask a configured route only after its matching device handler exists.
+///
+/// # Safety
+/// The Local APIC and target CPU must be initialized, and this entry must have
+/// been programmed with `program_masked_redirection`. The device must be ready
+/// to interrupt. Serialize I/O APIC selector/data transactions and keep the
+/// matching handler registered for as long as this input can deliver; the
+/// handler must be safe in hard-interrupt context.
+pub unsafe fn unmask_redirection<R: IoApicRegisters>(
+    registers: &mut R,
+    redirection_index: u16,
+    vector: u8,
+) -> Result<(), IoApicInitError> {
+    if !crate::interrupts::device_irq_handler_registered(vector) {
+        return Err(IoApicInitError::HandlerNotRegistered);
+    }
+    if redirection_index > u16::from(IOAPIC_MAX_REDIR_ENTRY) {
+        return Err(IoApicInitError::InvalidRedirectionIndex);
+    }
+
+    let version_register = registers.read(IOAPIC_REG_VERSION);
+    let version = version_register as u8;
+    if version == 0 || version == u8::MAX {
+        return Err(IoApicInitError::InvalidVersion);
+    }
+    let max_redirection_entry = ((version_register >> 16) & 0xff) as u8;
+    if max_redirection_entry > IOAPIC_MAX_REDIR_ENTRY {
+        return Err(IoApicInitError::UnsupportedRedirectionCount);
+    }
+    if redirection_index > u16::from(max_redirection_entry) {
+        return Err(IoApicInitError::InvalidRedirectionIndex);
+    }
+
+    let low_register = (IOAPIC_REG_REDIR_BASE + redirection_index * 2) as u8;
+    let low = registers.read(low_register);
+    if low & IOAPIC_REDIR_MASKED == 0 {
+        return Err(IoApicInitError::RedirectionAlreadyUnmasked);
+    }
+    let readonly_low = (1 << 12) | (1 << 14);
+    if low & !(IOAPIC_REDIR_ALLOWED_LOW | readonly_low) != 0
+        || !(0x40..=0xef).contains(&((low & 0xff) as u8))
+    {
+        return Err(IoApicInitError::InvalidRedirectionValue);
+    }
+    if (low & 0xff) as u8 != vector {
+        return Err(IoApicInitError::RedirectionVectorMismatch);
+    }
+    let high_register = low_register + 1;
+    if registers.read(high_register) & 0x00ff_ffff != 0 {
+        return Err(IoApicInitError::InvalidRedirectionValue);
+    }
+    registers.write(low_register, low & !IOAPIC_REDIR_MASKED);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         IOAPIC_REDIR_MASKED, IOAPIC_REG_ID, IOAPIC_REG_REDIR_BASE, IOAPIC_REG_VERSION,
         IoApicInitError, IoApicRegisters, mask_all_redirections, program_masked_redirection,
+        unmask_redirection,
     };
+    use crate::interrupts::{register_device_irq_handler, unregister_device_irq_handler};
     use std::vec::Vec;
 
     struct FakeIoApic {
@@ -148,6 +209,8 @@ mod tests {
             self.writes.push((register, value));
         }
     }
+
+    extern "C" fn test_device_handler(_: u8) {}
 
     #[test]
     fn masks_every_route_without_changing_other_low_word_bits() {
@@ -243,5 +306,48 @@ mod tests {
             Err(IoApicInitError::InvalidRedirectionValue)
         );
         assert!(apic.writes.is_empty());
+    }
+
+    #[test]
+    fn only_unmasks_a_matching_route_with_a_registered_handler() {
+        let mut apic = FakeIoApic::new(0x20, 23);
+        let vector = 0x45;
+        let low_register = (IOAPIC_REG_REDIR_BASE + 2 * 2) as u8;
+        let high_register = low_register + 1;
+        apic.registers[usize::from(low_register)] = IOAPIC_REDIR_MASKED | u32::from(vector);
+        apic.registers[usize::from(high_register)] = 2 << 24;
+
+        // SAFETY: the fake controller has no physical interrupt source.
+        assert_eq!(
+            unsafe { unmask_redirection(&mut apic, 2, vector) },
+            Err(IoApicInitError::HandlerNotRegistered)
+        );
+        assert!(apic.writes.is_empty());
+
+        // SAFETY: route remains masked and the test handler is static and IRQ-safe.
+        assert_eq!(
+            unsafe { register_device_irq_handler(vector, test_device_handler) },
+            Ok(())
+        );
+        apic.registers[usize::from(low_register)] = IOAPIC_REDIR_MASKED | 0x46;
+        // SAFETY: fake controller has no physical source and the handler remains registered.
+        assert_eq!(
+            unsafe { unmask_redirection(&mut apic, 2, vector) },
+            Err(IoApicInitError::RedirectionVectorMismatch)
+        );
+        assert!(apic.writes.is_empty());
+
+        apic.registers[usize::from(low_register)] = IOAPIC_REDIR_MASKED | u32::from(vector);
+        // SAFETY: test-only fake route is initialized and the registered static
+        // handler remains in place for the full unmask operation.
+        assert_eq!(unsafe { unmask_redirection(&mut apic, 2, vector) }, Ok(()));
+        assert_eq!(apic.registers[usize::from(low_register)], u32::from(vector));
+        assert_eq!(apic.writes, [(low_register, u32::from(vector))]);
+        // SAFETY: fake route is masked again and there can be no in-flight CPU handler.
+        apic.registers[usize::from(low_register)] |= IOAPIC_REDIR_MASKED;
+        assert_eq!(
+            unsafe { unregister_device_irq_handler(vector, test_device_handler) },
+            Ok(())
+        );
     }
 }

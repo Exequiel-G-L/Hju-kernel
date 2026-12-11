@@ -11,6 +11,7 @@ use egl_kernel::apic::{
 use egl_kernel::interrupts::dispatch_device_irq;
 use egl_kernel::ioapic::{
     IoApicInfo, IoApicInitError, IoApicRegisters, mask_all_redirections as mask_io_apic_inputs,
+    unmask_redirection as unmask_io_apic_input,
 };
 
 global_asm!(
@@ -652,6 +653,33 @@ pub unsafe fn mask_io_apic_redirections(address: u64) -> Result<IoApicInfo, IoAp
     };
     let mut registers = IoApicMmio { base };
     mask_io_apic_inputs(&mut registers)
+}
+
+/// Enable one configured I/O APIC input after verifying its vector has a handler.
+///
+/// # Safety
+/// `address` must be a writable supervisor UC mapping of a live I/O APIC page.
+/// The device must be initialized and ready to interrupt, and no other CPU may
+/// race the controller's selector/data registers.
+#[allow(dead_code)] // Device drivers will call this after registering their handler.
+pub unsafe fn unmask_io_apic_redirection(
+    address: u64,
+    redirection_index: u16,
+    vector: u8,
+) -> Result<(), IoApicInitError> {
+    if LOCAL_APIC_EOI_MODE.load(Ordering::Acquire) == 0 {
+        return Err(IoApicInitError::LocalApicUnavailable);
+    }
+    if address == 0 || address > u64::from(u32::MAX) || !address.is_multiple_of(4096) {
+        return Err(IoApicInitError::InvalidBaseAddress);
+    }
+    let Some(base) = core::ptr::NonNull::new(address as *mut u32) else {
+        return Err(IoApicInitError::InvalidBaseAddress);
+    };
+    let mut registers = IoApicMmio { base };
+    // SAFETY: the caller guarantees a live UC mapping and safe initialized
+    // device; this policy also checks handler registration and vector match.
+    unsafe { unmask_io_apic_input(&mut registers, redirection_index, vector) }
 }
 
 struct IoApicMmio {

@@ -162,6 +162,10 @@ pub unsafe fn unregister_device_irq_handler(
     unsafe { DEVICE_IRQ_HANDLERS.unregister(vector, handler) }
 }
 
+pub(crate) fn device_irq_handler_registered(vector: u8) -> bool {
+    DEVICE_IRQ_HANDLERS.get(vector).is_some()
+}
+
 /// Invoke the registered handler for a device vector, if one exists.
 ///
 /// # Safety
