@@ -13,6 +13,7 @@ use egl_kernel::ioapic::{
     IoApicInfo, IoApicInitError, IoApicRegisters, mask_all_redirections as mask_io_apic_inputs,
     unmask_redirection as unmask_io_apic_input,
 };
+use egl_kernel::smp::{self, TLB_SHOOTDOWN_VECTOR};
 
 global_asm!(
     ".macro HJU_OUT",
@@ -336,6 +337,7 @@ static INTERRUPT_COUNTS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 const LOCAL_APIC_EOI_XAPIC: u8 = 1;
 const LOCAL_APIC_EOI_X2APIC: u8 = 2;
 const X2APIC_ICR_MSR: u32 = 0x830;
+const X2APIC_ID_MSR: u32 = 0x802;
 const MAX_XAPIC_IPI_POLLS: usize = 1_000_000;
 
 unsafe extern "C" {
@@ -529,8 +531,27 @@ extern "C" fn hju_interrupt_dispatch(vector: u64) {
     INTERRUPT_COUNTS[vector as usize].fetch_add(1, Ordering::Relaxed);
     // SAFETY: the common assembly stub saved all GPR and x87/SSE state, runs
     // with IF clear on IST4, and owns the EOI after the handler returns.
-    unsafe { dispatch_device_irq(vector as u8) };
+    if vector as u8 == TLB_SHOOTDOWN_VECTOR {
+        service_tlb_shootdown_interrupt();
+    } else {
+        unsafe { dispatch_device_irq(vector as u8) };
+    }
     local_apic_eoi();
+}
+
+fn service_tlb_shootdown_interrupt() {
+    let apic_id = current_local_apic_id().unwrap_or_else(|_| stop_all_cpus());
+    let cpu_index = smp::CPU_REGISTRY
+        .index_for_apic_id(apic_id)
+        .unwrap_or_else(|| stop_all_cpus());
+    let handled = smp::TLB_SHOOTDOWN.handle_ipi(cpu_index, |address| {
+        // SAFETY: the coordinator validates the canonical address before
+        // publishing it and this interrupt runs at ring 0.
+        unsafe { egl_kernel::paging::invalidate_page(address) }.unwrap_or_else(|_| stop_all_cpus());
+    });
+    if handled.is_err() {
+        stop_all_cpus();
+    }
 }
 
 fn local_apic_eoi() {
@@ -640,7 +661,6 @@ pub unsafe fn enable_and_initialize_local_apic(
     }
 }
 
-#[allow(dead_code)] // Used when the AP startup path begins issuing IPIs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IpiSendError {
     LocalApicUnavailable,
@@ -659,7 +679,6 @@ pub enum IpiSendError {
 /// published by `enable_and_initialize_local_apic`. For xAPIC, the Local APIC
 /// page must remain mapped as writable, supervisor UC memory. The caller must
 /// serialize ICR writes made by other contexts on this same CPU.
-#[allow(dead_code)] // AP startup and TLB shootdown will use this interface.
 pub unsafe fn send_local_apic_ipi(command: apic::IpiCommand) -> Result<(), IpiSendError> {
     match LOCAL_APIC_EOI_MODE.load(Ordering::Acquire) {
         LOCAL_APIC_EOI_XAPIC => {
@@ -696,6 +715,41 @@ pub unsafe fn send_local_apic_ipi(command: apic::IpiCommand) -> Result<(), IpiSe
             Ok(())
         }
         _ => Err(IpiSendError::LocalApicUnavailable),
+    }
+}
+
+pub fn current_local_apic_id() -> Result<u32, IpiSendError> {
+    match LOCAL_APIC_EOI_MODE.load(Ordering::Acquire) {
+        LOCAL_APIC_EOI_XAPIC => {
+            let base = LOCAL_APIC_EOI_BASE.load(Ordering::Relaxed);
+            if base == 0 {
+                return Err(IpiSendError::LocalApicUnavailable);
+            }
+            let register = (base + u64::from(apic::APIC_REG_ID)) as *const u32;
+            // SAFETY: the xAPIC page was validated and mapped UC before the
+            // mode was published; the aligned ID register is readable.
+            Ok(unsafe { core::ptr::read_volatile(register) } >> 24)
+        }
+        LOCAL_APIC_EOI_X2APIC => Ok(read_msr(X2APIC_ID_MSR) as u32),
+        _ => Err(IpiSendError::LocalApicUnavailable),
+    }
+}
+
+/// Stop every responsive CPU when a page-table update cannot be synchronized.
+/// Returning to a caller after a failed TLB shootdown could expose stale
+/// translations to memory that has already been repurposed.
+pub fn stop_all_cpus() -> ! {
+    // SAFETY: this is the unrecoverable path after APIC initialization; a
+    // broadcast NMI stops CPUs even when their maskable interrupts are off.
+    let _ = unsafe {
+        send_local_apic_ipi(apic::IpiCommand {
+            kind: apic::IpiKind::Nmi,
+            target: apic::IpiTarget::AllExcludingSelf,
+        })
+    };
+    loop {
+        // SAFETY: failure is unrecoverable; disable interrupts and halt.
+        unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
     }
 }
 

@@ -8,11 +8,20 @@ use egl_format::BootInfo;
 use egl_kernel::paging::{
     MapError, Mapper, PAGE_SIZE, PageIndices, PageTable, TableMemory, Translation,
 };
-use egl_kernel::{memory, paging::PageFlags, sync::SpinMutex};
+use egl_kernel::{
+    memory,
+    paging::PageFlags,
+    smp::{self, OnlineCpu, TlbShootdownGuard},
+    sync::SpinMutex,
+};
 
 const BOOTSTRAP_TABLE_COUNT: usize = 64;
 const MAX_DYNAMIC_TABLE_FRAMES: usize = 512;
 const PML4_SLOT_SIZE: u64 = 1 << 39;
+const EMPTY_ONLINE_CPU: OnlineCpu = OnlineCpu {
+    index: usize::MAX,
+    apic_id: u32::MAX,
+};
 
 // The pool is inside the loaded kernel image, so the active UEFI mappings
 // already cover it. These frames remain reserved as LOADER_CODE after handoff.
@@ -20,6 +29,101 @@ static mut BOOTSTRAP_TABLES: [PageTable; BOOTSTRAP_TABLE_COUNT] =
     [PageTable::zeroed(); BOOTSTRAP_TABLE_COUNT];
 static ACTIVE_MAPPER: SpinMutex<Option<Mapper<EarlyTableMemory>>> = SpinMutex::new(None);
 static ACTIVE_DIRECT_MAP_BASE: AtomicU64 = AtomicU64::new(0);
+
+fn acquire_tlb_guard() -> Result<TlbShootdownGuard<'static>, MapError> {
+    let guard = smp::TLB_SHOOTDOWN
+        .lock_mutation()
+        .map_err(|_| MapError::SmpShootdownBusy)?;
+    if smp::TLB_SHOOTDOWN.is_poisoned() {
+        return Err(MapError::SmpShootdownPoisoned);
+    }
+    Ok(guard)
+}
+
+fn prepare_online_targets(
+    output: &mut [OnlineCpu; smp::MAX_CPUS],
+) -> Result<(usize, Option<usize>), MapError> {
+    let online_count = smp::CPU_REGISTRY.online_count();
+    if online_count <= 1 {
+        return Ok((0, None));
+    }
+
+    let current_apic_id =
+        crate::arch::current_local_apic_id().map_err(|_| MapError::SmpShootdownBusy)?;
+    let self_index = smp::CPU_REGISTRY
+        .index_for_apic_id(current_apic_id)
+        .ok_or(MapError::SmpShootdownBusy)?;
+    let snapshot_count = smp::CPU_REGISTRY
+        .online_snapshot(output)
+        .map_err(|_| MapError::SmpShootdownBusy)?;
+    if snapshot_count != online_count {
+        return Err(MapError::SmpShootdownBusy);
+    }
+
+    let mut target_count = 0;
+    let mut found_self = false;
+    for read_index in 0..snapshot_count {
+        let cpu = output[read_index];
+        if cpu.index == self_index {
+            if cpu.apic_id != current_apic_id {
+                return Err(MapError::SmpShootdownBusy);
+            }
+            found_self = true;
+        } else {
+            output[target_count] = cpu;
+            target_count += 1;
+        }
+    }
+    if !found_self || target_count + 1 != snapshot_count {
+        return Err(MapError::SmpShootdownBusy);
+    }
+    Ok((target_count, Some(self_index)))
+}
+
+fn synchronize_tlb_page(
+    guard: &TlbShootdownGuard<'_>,
+    targets: &[OnlineCpu],
+    self_index: Option<usize>,
+    virtual_address: u64,
+) {
+    if targets.is_empty() {
+        // SAFETY: the active mapper validated this canonical address.
+        unsafe { egl_kernel::paging::invalidate_page(virtual_address) }
+            .unwrap_or_else(|_| crate::arch::stop_all_cpus());
+        return;
+    }
+
+    let Some(self_index) = self_index else {
+        crate::arch::stop_all_cpus();
+    };
+    let result = smp::TLB_SHOOTDOWN.invalidate_page_locked(
+        guard,
+        self_index,
+        targets,
+        virtual_address,
+        |apic_id| {
+            // SAFETY: every target is online in the validated MADT inventory,
+            // its per-CPU IDT is ready, and the shootdown guard serializes ICR use.
+            unsafe {
+                crate::arch::send_local_apic_ipi(egl_kernel::apic::IpiCommand {
+                    kind: egl_kernel::apic::IpiKind::Fixed {
+                        vector: smp::TLB_SHOOTDOWN_VECTOR,
+                    },
+                    target: egl_kernel::apic::IpiTarget::ApicId(apic_id),
+                })
+            }
+            .is_ok()
+        },
+        |address| {
+            // SAFETY: the coordinator validated this canonical address.
+            unsafe { egl_kernel::paging::invalidate_page(address) }
+                .unwrap_or_else(|_| crate::arch::stop_all_cpus());
+        },
+    );
+    if result.is_err() {
+        crate::arch::stop_all_cpus();
+    }
+}
 
 pub struct PreparedRoot {
     mapper: Mapper<EarlyTableMemory>,
@@ -310,9 +414,8 @@ impl PreparedRoot {
     }
 }
 
-/// Map a page in the active kernel root and invalidate its local TLB entry.
-/// This bootstrap interface requires a single CPU and interrupts disabled;
-/// SMP use needs inter-processor TLB shootdown support.
+/// Map a page in the active kernel root and synchronize its TLB entry on every
+/// online CPU. Do not call this from hard-interrupt context.
 pub fn map_4k(
     virtual_address: u64,
     physical_address: u64,
@@ -321,25 +424,32 @@ pub fn map_4k(
     map_4k_with_pat_index(virtual_address, physical_address, flags, 0)
 }
 
-/// Map one 4 KiB page with the selected PAT entry and invalidate the local TLB.
+/// Map one 4 KiB page with the selected PAT entry and synchronize all online
+/// CPUs before returning.
 /// The caller is responsible for selecting the memory type appropriate for
-/// the physical region. SMP use requires TLB shootdown on every CPU.
+/// the physical region.
 pub fn map_4k_with_pat_index(
     virtual_address: u64,
     physical_address: u64,
     flags: PageFlags,
     pat_index: u8,
 ) -> Result<(), MapError> {
+    let tlb_guard = acquire_tlb_guard()?;
+    let mut online = [EMPTY_ONLINE_CPU; smp::MAX_CPUS];
+    let (target_count, self_index) = prepare_online_targets(&mut online)?;
     let mut active = ACTIVE_MAPPER.lock_irqsave();
     let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
     mapper.map_4k_with_pat_index(virtual_address, physical_address, flags, pat_index)?;
-    // SAFETY: executing in ring 0; the mapper validated this canonical address,
-    // and its lock serializes local edits. Interrupts remain disabled at boot.
-    unsafe { egl_kernel::paging::invalidate_page(virtual_address) }
+    synchronize_tlb_page(
+        &tlb_guard,
+        &online[..target_count],
+        self_index,
+        virtual_address,
+    );
+    Ok(())
 }
 
-/// Map one 2 MiB page in the active root and invalidate its local TLB entry.
-/// This bootstrap interface requires a single CPU; SMP use needs TLB shootdown.
+/// Map one 2 MiB page in the active root and synchronize all online CPUs.
 pub fn map_2m(
     virtual_address: u64,
     physical_address: u64,
@@ -348,25 +458,34 @@ pub fn map_2m(
     map_2m_with_pat_index(virtual_address, physical_address, flags, 0)
 }
 
-/// Map one 2 MiB page with the selected PAT entry and invalidate the local TLB.
+/// Map one 2 MiB page with the selected PAT entry and synchronize all online
+/// CPUs.
 /// The caller is responsible for selecting the memory type appropriate for
-/// the physical region. SMP use requires TLB shootdown on every CPU.
+/// the physical region.
 pub fn map_2m_with_pat_index(
     virtual_address: u64,
     physical_address: u64,
     flags: PageFlags,
     pat_index: u8,
 ) -> Result<(), MapError> {
+    let tlb_guard = acquire_tlb_guard()?;
+    let mut online = [EMPTY_ONLINE_CPU; smp::MAX_CPUS];
+    let (target_count, self_index) = prepare_online_targets(&mut online)?;
     let mut active = ACTIVE_MAPPER.lock_irqsave();
     let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
     mapper.map_2m_with_pat_index(virtual_address, physical_address, flags, pat_index)?;
-    // SAFETY: the mapper validated this address and this CPU runs at ring 0.
-    unsafe { egl_kernel::paging::invalidate_page(virtual_address) }
+    synchronize_tlb_page(
+        &tlb_guard,
+        &online[..target_count],
+        self_index,
+        virtual_address,
+    );
+    Ok(())
 }
 
 /// Map one 1 GiB page in the active kernel root. This returns
 /// `Unsupported1GiBPage` unless the boot CPU advertises PDPE1GB.
-/// SMP use requires TLB shootdown on every CPU using this root.
+/// Every online CPU using the shared kernel root receives a TLB shootdown.
 pub fn map_1g(
     virtual_address: u64,
     physical_address: u64,
@@ -375,57 +494,88 @@ pub fn map_1g(
     map_1g_with_pat_index(virtual_address, physical_address, flags, 0)
 }
 
-/// Map one 1 GiB page with an explicit PAT entry and invalidate the local TLB.
+/// Map one 1 GiB page with an explicit PAT entry and synchronize all online
+/// CPUs.
 /// PDPE1GB must be supported; the caller is responsible for choosing the
-/// appropriate memory type. SMP use requires TLB shootdown on every CPU.
+/// appropriate memory type.
 pub fn map_1g_with_pat_index(
     virtual_address: u64,
     physical_address: u64,
     flags: PageFlags,
     pat_index: u8,
 ) -> Result<(), MapError> {
+    let tlb_guard = acquire_tlb_guard()?;
+    let mut online = [EMPTY_ONLINE_CPU; smp::MAX_CPUS];
+    let (target_count, self_index) = prepare_online_targets(&mut online)?;
     let mut active = ACTIVE_MAPPER.lock_irqsave();
     let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
     mapper.map_1g_with_pat_index(virtual_address, physical_address, flags, pat_index)?;
-    // SAFETY: the mapper validated this address and this CPU runs at ring 0.
-    unsafe { egl_kernel::paging::invalidate_page(virtual_address) }
+    synchronize_tlb_page(
+        &tlb_guard,
+        &online[..target_count],
+        self_index,
+        virtual_address,
+    );
+    Ok(())
 }
 
-/// Remove a page from the active kernel root and invalidate its local TLB entry.
-/// This returns the physical frame; the caller owns deciding when it is reusable.
-/// This bootstrap interface requires a single CPU and interrupts disabled.
+/// Remove a page from the active kernel root and invalidate its TLB entry on
+/// every online CPU before returning the physical frame. The caller decides
+/// when the frame can be reused.
 pub fn unmap_4k(virtual_address: u64) -> Result<u64, MapError> {
+    let tlb_guard = acquire_tlb_guard()?;
+    let mut online = [EMPTY_ONLINE_CPU; smp::MAX_CPUS];
+    let (target_count, self_index) = prepare_online_targets(&mut online)?;
     let mut active = ACTIVE_MAPPER.lock_irqsave();
     let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
     let frame = mapper.unmap_4k(virtual_address)?;
-    // SAFETY: the address was validated by unmap_4k and this CPU runs at ring 0.
-    unsafe { egl_kernel::paging::invalidate_page(virtual_address)? };
+    synchronize_tlb_page(
+        &tlb_guard,
+        &online[..target_count],
+        self_index,
+        virtual_address,
+    );
     Ok(frame)
 }
 
-/// Remove one 2 MiB mapping from the active root and invalidate its local TLB
-/// entry. SMP use requires TLB shootdown on every CPU using this root.
+/// Remove one 2 MiB mapping and wait for every online CPU using the shared root
+/// to invalidate it before returning its physical frame.
 pub fn unmap_2m(virtual_address: u64) -> Result<u64, MapError> {
+    let tlb_guard = acquire_tlb_guard()?;
+    let mut online = [EMPTY_ONLINE_CPU; smp::MAX_CPUS];
+    let (target_count, self_index) = prepare_online_targets(&mut online)?;
     let mut active = ACTIVE_MAPPER.lock_irqsave();
     let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
     let frame = mapper.unmap_2m(virtual_address)?;
-    // SAFETY: the address was validated by unmap_2m and this CPU runs at ring 0.
-    unsafe { egl_kernel::paging::invalidate_page(virtual_address)? };
+    synchronize_tlb_page(
+        &tlb_guard,
+        &online[..target_count],
+        self_index,
+        virtual_address,
+    );
     Ok(frame)
 }
 
-/// Remove one 1 GiB mapping from the active kernel root and invalidate its
-/// local TLB entry. SMP use requires TLB shootdown on every CPU using this root.
+/// Remove one 1 GiB mapping and wait for every online CPU using the shared root
+/// to invalidate it before returning its physical frame.
 pub fn unmap_1g(virtual_address: u64) -> Result<u64, MapError> {
+    let tlb_guard = acquire_tlb_guard()?;
+    let mut online = [EMPTY_ONLINE_CPU; smp::MAX_CPUS];
+    let (target_count, self_index) = prepare_online_targets(&mut online)?;
     let mut active = ACTIVE_MAPPER.lock_irqsave();
     let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
     let frame = mapper.unmap_1g(virtual_address)?;
-    // SAFETY: the address was validated by unmap_1g and this CPU runs at ring 0.
-    unsafe { egl_kernel::paging::invalidate_page(virtual_address)? };
+    synchronize_tlb_page(
+        &tlb_guard,
+        &online[..target_count],
+        self_index,
+        virtual_address,
+    );
     Ok(frame)
 }
 
 pub fn translate(virtual_address: u64) -> Result<u64, MapError> {
+    let _tlb_guard = acquire_tlb_guard()?;
     ACTIVE_MAPPER
         .lock_irqsave()
         .as_mut()
@@ -627,6 +777,7 @@ pub fn physical_range_cache_pat_index(physical_start: u64, size: u64) -> Result<
     if base == 0 {
         return Err(MapError::NoDirectMap);
     }
+    let _tlb_guard = acquire_tlb_guard()?;
     let mut active = ACTIVE_MAPPER.lock_irqsave();
     let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
     let mut physical = physical_start;
@@ -658,6 +809,7 @@ fn translate_direct_map(physical_address: u64) -> Result<(u64, Translation), Map
     let virtual_address = base
         .checked_add(physical_address)
         .ok_or(MapError::PhysicalAddressOutOfRange)?;
+    let _tlb_guard = acquire_tlb_guard()?;
     let translation = ACTIVE_MAPPER
         .lock_irqsave()
         .as_mut()

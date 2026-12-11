@@ -159,6 +159,8 @@ pub enum MapError {
     CacheTypeConflict,
     InvalidMemoryMap,
     AliasedPhysicalAddress,
+    SmpShootdownBusy,
+    SmpShootdownPoisoned,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

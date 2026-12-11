@@ -16,6 +16,11 @@ pub struct SpinMutex<T> {
     value: UnsafeCell<T>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LockAcquireError {
+    InterruptsDisabledWhileContended,
+}
+
 unsafe impl<T: Send> Send for SpinMutex<T> {}
 unsafe impl<T: Send> Sync for SpinMutex<T> {}
 
@@ -40,6 +45,43 @@ impl<T> SpinMutex<T> {
     pub fn lock_irqsave(&self) -> SpinGuard<'_, T> {
         let restore_interrupts = disable_local_interrupts();
         self.lock_with_interrupt_restore(restore_interrupts)
+    }
+
+    /// Acquire while leaving interrupts enabled during contention, then mask
+    /// local interrupts only after the lock is won. If the caller entered with
+    /// interrupts already disabled and another CPU owns the lock, return
+    /// instead of spinning where an IPI handler could be blocked.
+    pub fn lock_irqsave_after_acquire(&self) -> Result<SpinGuard<'_, T>, LockAcquireError> {
+        if !local_interrupts_enabled() {
+            return self
+                .locked
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .map(|_| SpinGuard {
+                    mutex: self,
+                    restore_interrupts: false,
+                    _not_send: PhantomData,
+                })
+                .map_err(|_| LockAcquireError::InterruptsDisabledWhileContended);
+        }
+
+        loop {
+            while self.locked.load(Ordering::Relaxed) {
+                spin_loop();
+            }
+            let restore_interrupts = disable_local_interrupts();
+            if self
+                .locked
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok(SpinGuard {
+                    mutex: self,
+                    restore_interrupts,
+                    _not_send: PhantomData,
+                });
+            }
+            restore_local_interrupts(restore_interrupts);
+        }
     }
 
     fn lock_with_interrupt_restore(&self, restore_interrupts: bool) -> SpinGuard<'_, T> {
@@ -141,6 +183,21 @@ fn disable_local_interrupts() -> bool {
 }
 
 #[inline]
+fn local_interrupts_enabled() -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        let flags: u64;
+        // SAFETY: reading RFLAGS is valid at ring 0 and does not modify state.
+        unsafe { asm!("pushfq", "pop {}", out(reg) flags) };
+        flags & (1 << 9) != 0
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        true
+    }
+}
+
+#[inline]
 fn restore_local_interrupts(restore: bool) {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     if restore {
@@ -188,5 +245,14 @@ mod tests {
         assert_eq!(*guard, 8);
         assert!(mutex.try_lock_irqsave().is_none());
         drop(guard);
+    }
+
+    #[test]
+    fn after_acquire_irqsave_lock_can_be_used_without_contenders() {
+        let lock = SpinMutex::new(7usize);
+        let mut guard = lock.lock_irqsave_after_acquire().unwrap();
+        *guard += 1;
+        drop(guard);
+        assert_eq!(*lock.lock(), 8);
     }
 }

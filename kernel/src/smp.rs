@@ -2,7 +2,10 @@
 //! and future application-processor startup code.
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use crate::{paging, sync::SpinMutex};
+use crate::{
+    paging,
+    sync::{LockAcquireError, SpinGuard, SpinMutex},
+};
 
 pub const MAX_CPUS: usize = 256;
 /// Reserved Local APIC vector for synchronous page-translation shootdowns.
@@ -29,6 +32,7 @@ pub enum CpuRegistryError {
     InvalidIndex,
     WrongProcessor,
     InvalidTransition,
+    MissingShootdownGuard,
     OnlineSnapshotTooSmall,
 }
 
@@ -151,7 +155,20 @@ impl CpuRegistry {
     /// Mark an AP online only after it reports the MADT APIC ID, installs its
     /// per-CPU interrupt state, and synchronizes its active root with all
     /// kernel page-table changes made before this transition.
-    pub fn mark_online(&self, index: usize, observed_apic_id: u32) -> Result<(), CpuRegistryError> {
+    ///
+    /// # Safety
+    /// The caller must be the AP identified by `observed_apic_id`, hold the
+    /// global shootdown guard through this transition, and have loaded the
+    /// shared kernel root with a complete local TLB flush before publication.
+    pub unsafe fn mark_online(
+        &self,
+        guard: &TlbShootdownGuard<'_>,
+        index: usize,
+        observed_apic_id: u32,
+    ) -> Result<(), CpuRegistryError> {
+        if !guard.protects_global_registry() {
+            return Err(CpuRegistryError::MissingShootdownGuard);
+        }
         let slot = self.slot(index)?;
         if slot.apic_id.load(Ordering::Acquire) != observed_apic_id {
             return Err(CpuRegistryError::WrongProcessor);
@@ -167,7 +184,20 @@ impl CpuRegistry {
         Ok(())
     }
 
-    pub fn mark_failed(&self, index: usize) -> Result<(), CpuRegistryError> {
+    /// Mark startup failed only while holding the global shootdown gate and
+    /// after the failed AP has been stopped so it cannot use the shared root.
+    ///
+    /// # Safety
+    /// The caller must have stopped or reset the processor so it cannot resume
+    /// using the shared kernel page tables after it is removed from snapshots.
+    pub unsafe fn mark_failed(
+        &self,
+        guard: &TlbShootdownGuard<'_>,
+        index: usize,
+    ) -> Result<(), CpuRegistryError> {
+        if !guard.protects_global_registry() {
+            return Err(CpuRegistryError::MissingShootdownGuard);
+        }
         let slot = self.slot(index)?;
         slot.state
             .compare_exchange(
@@ -264,6 +294,20 @@ pub struct TlbShootdown {
     spin_limit: usize,
 }
 
+/// Serializes a page-table operation with TLB invalidation. Acquire this before
+/// taking any page-table lock; contenders keep local interrupts enabled so
+/// they can service a remote shootdown while waiting.
+pub struct TlbShootdownGuard<'a> {
+    owner: &'a TlbShootdown,
+    _guard: SpinGuard<'a, ()>,
+}
+
+impl TlbShootdownGuard<'_> {
+    fn protects_global_registry(&self) -> bool {
+        core::ptr::eq(self.owner, &TLB_SHOOTDOWN)
+    }
+}
+
 struct TlbMailbox {
     address: AtomicU64,
     requested_generation: AtomicU64,
@@ -291,6 +335,8 @@ pub enum TlbShootdownError {
     TransportFailed,
     AcknowledgementTimeout,
     Poisoned,
+    InterruptsDisabledWhileContended,
+    InvalidGuard,
 }
 
 pub const TLB_SHOOTDOWN_MAX_SPINS: usize = 10_000_000;
@@ -305,6 +351,18 @@ impl TlbShootdown {
             serialize: SpinMutex::new(()),
             spin_limit: TLB_SHOOTDOWN_MAX_SPINS,
         }
+    }
+
+    pub fn lock_mutation(&self) -> Result<TlbShootdownGuard<'_>, TlbShootdownError> {
+        let guard = self.serialize.lock_irqsave_after_acquire().map_err(
+            |LockAcquireError::InterruptsDisabledWhileContended| {
+                TlbShootdownError::InterruptsDisabledWhileContended
+            },
+        )?;
+        Ok(TlbShootdownGuard {
+            owner: self,
+            _guard: guard,
+        })
     }
 
     #[cfg(test)]
@@ -332,6 +390,32 @@ impl TlbShootdown {
         self_index: usize,
         targets: &[OnlineCpu],
         address: u64,
+        send_ipi: F,
+        invalidate_local: L,
+    ) -> Result<(), TlbShootdownError>
+    where
+        F: FnMut(u32) -> bool,
+        L: FnOnce(u64),
+    {
+        let guard = self.lock_mutation()?;
+        self.invalidate_page_locked(
+            &guard,
+            self_index,
+            targets,
+            address,
+            send_ipi,
+            invalidate_local,
+        )
+    }
+
+    /// Complete a shootdown while holding a guard acquired before every lock
+    /// that protects the page-table change being invalidated.
+    pub fn invalidate_page_locked<F, L>(
+        &self,
+        guard: &TlbShootdownGuard<'_>,
+        self_index: usize,
+        targets: &[OnlineCpu],
+        address: u64,
         mut send_ipi: F,
         invalidate_local: L,
     ) -> Result<(), TlbShootdownError>
@@ -339,7 +423,9 @@ impl TlbShootdown {
         F: FnMut(u32) -> bool,
         L: FnOnce(u64),
     {
-        let _guard = self.serialize.lock_irqsave();
+        if !core::ptr::eq(self, guard.owner) {
+            return Err(TlbShootdownError::InvalidGuard);
+        }
         if self.poisoned.load(Ordering::Acquire) {
             return Err(TlbShootdownError::Poisoned);
         }
@@ -474,7 +560,7 @@ pub static TLB_SHOOTDOWN: TlbShootdown = TlbShootdown::new();
 #[cfg(test)]
 mod tests {
     use super::{
-        CpuRegistry, CpuRegistryError, CpuState, MAX_CPUS, OnlineCpu, TlbShootdown,
+        CpuRegistry, CpuRegistryError, CpuState, MAX_CPUS, OnlineCpu, TLB_SHOOTDOWN, TlbShootdown,
         TlbShootdownError,
     };
 
@@ -490,11 +576,19 @@ mod tests {
         assert_eq!(registry.state(1), Some(CpuState::Online));
         assert_eq!(registry.begin_startup(2), Ok(11));
         assert_eq!(registry.state(2), Some(CpuState::Starting));
+        let unrelated_coordinator = TlbShootdown::new();
+        let unrelated_guard = unrelated_coordinator.lock_mutation().unwrap();
         assert_eq!(
-            registry.mark_online(2, 12),
+            unsafe { registry.mark_online(&unrelated_guard, 2, 11) },
+            Err(CpuRegistryError::MissingShootdownGuard)
+        );
+        drop(unrelated_guard);
+        let guard = TLB_SHOOTDOWN.lock_mutation().unwrap();
+        assert_eq!(
+            unsafe { registry.mark_online(&guard, 2, 12) },
             Err(CpuRegistryError::WrongProcessor)
         );
-        assert_eq!(registry.mark_online(2, 11), Ok(()));
+        assert_eq!(unsafe { registry.mark_online(&guard, 2, 11) }, Ok(()));
         assert_eq!(registry.online_count(), 2);
         assert_eq!(
             registry.begin_startup(2),
@@ -534,10 +628,11 @@ mod tests {
         let registry = CpuRegistry::new();
         registry.initialize(&[4, 9], 4).unwrap();
         assert_eq!(registry.begin_startup(1), Ok(9));
-        assert_eq!(registry.mark_failed(1), Ok(()));
+        let guard = TLB_SHOOTDOWN.lock_mutation().unwrap();
+        assert_eq!(unsafe { registry.mark_failed(&guard, 1) }, Ok(()));
         assert_eq!(registry.state(1), Some(CpuState::Failed));
         assert_eq!(
-            registry.mark_online(1, 9),
+            unsafe { registry.mark_online(&guard, 1, 9) },
             Err(CpuRegistryError::InvalidTransition)
         );
         assert_eq!(registry.state(2), None);
@@ -566,7 +661,8 @@ mod tests {
         );
         assert_eq!(registry.begin_startup(1), Ok(9));
         assert_eq!(registry.online_snapshot(&mut snapshot), Ok(1));
-        assert_eq!(registry.mark_online(1, 9), Ok(()));
+        let guard = TLB_SHOOTDOWN.lock_mutation().unwrap();
+        assert_eq!(unsafe { registry.mark_online(&guard, 1, 9) }, Ok(()));
         assert_eq!(registry.online_snapshot(&mut snapshot), Ok(2));
         assert_eq!(
             snapshot[1],

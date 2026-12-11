@@ -54,7 +54,9 @@ unsafe impl GlobalAlloc for KernelGlobalAllocator {
 }
 
 fn allocate_after_heap_growth(layout: Layout) -> *mut u8 {
-    let mut growth = HEAP_GROWTH.lock_irqsave();
+    // Keep interrupts enabled while waiting so this CPU can service an IPI
+    // shootdown initiated by the CPU currently growing the shared heap.
+    let mut growth = HEAP_GROWTH.lock();
     let mut pointer = unsafe { GlobalAlloc::alloc(&GLOBAL_ALLOCATOR.heap, layout) };
     while pointer.is_null() && grow_global_heap_region(&mut growth) {
         // SAFETY: each successful growth installs and registers a mapped heap
@@ -533,8 +535,8 @@ fn activate_kernel_root(
     let Some(bitmap_end) = last_address(info.frame_bitmap_address, info.frame_bitmap_bytes) else {
         return Err(MapError::InvalidRange);
     };
-    let mut critical = [0u64; 37 + acpi::MAX_MADT_IO_APICS];
-    let mut critical_count = 36usize;
+    let mut critical = [0u64; 39 + acpi::MAX_MADT_IO_APICS];
+    let mut critical_count = 38usize;
     critical[0] = boot_info as u64;
     critical[1] = info_end;
     critical[2] = info.memory_map_address;
@@ -547,7 +549,7 @@ fn activate_kernel_root(
     critical[12..28].copy_from_slice(&arch::table_addresses());
     critical[28..30].copy_from_slice(&heap_addresses());
     critical[30..34].copy_from_slice(&allocator_addresses());
-    critical[34..36].copy_from_slice(&smp_registry_addresses());
+    critical[34..38].copy_from_slice(&smp_state_addresses());
     match apic_startup {
         Some((state, address)) if state.mode != apic::ApicMode::X2Apic => {
             critical[critical_count] = address;
@@ -683,10 +685,13 @@ fn allocator_addresses() -> [u64; 4] {
     ]
 }
 
-fn smp_registry_addresses() -> [u64; 2] {
-    let start = core::ptr::addr_of!(smp::CPU_REGISTRY) as u64;
+fn smp_state_addresses() -> [u64; 4] {
+    let registry_start = core::ptr::addr_of!(smp::CPU_REGISTRY) as u64;
+    let shootdown_start = core::ptr::addr_of!(smp::TLB_SHOOTDOWN) as u64;
     [
-        start,
-        start + core::mem::size_of::<smp::CpuRegistry>() as u64 - 1,
+        registry_start,
+        registry_start + core::mem::size_of::<smp::CpuRegistry>() as u64 - 1,
+        shootdown_start,
+        shootdown_start + core::mem::size_of::<smp::TlbShootdown>() as u64 - 1,
     ]
 }

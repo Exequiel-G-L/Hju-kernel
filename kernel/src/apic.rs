@@ -35,6 +35,7 @@ const APIC_ICR_SHORTHAND_SHIFT: u32 = 18;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IpiKind {
     Fixed { vector: u8 },
+    Nmi,
     Init,
     Startup { vector: u8 },
 }
@@ -82,6 +83,7 @@ fn encode_ipi_low(command: IpiCommand) -> Result<u32, IpiEncodingError> {
     let (vector, delivery, level, trigger) = match command.kind {
         IpiKind::Fixed { vector } if vector >= 16 => (u32::from(vector), 0, 0, 0),
         IpiKind::Fixed { .. } => return Err(IpiEncodingError::InvalidVector),
+        IpiKind::Nmi => (0, 4 << 8, 0, 0),
         IpiKind::Init => (0, 5 << 8, APIC_ICR_LEVEL_ASSERT, APIC_ICR_TRIGGER_LEVEL),
         IpiKind::Startup { vector } if vector != 0 => {
             (u32::from(vector), 6 << 8, APIC_ICR_LEVEL_ASSERT, 0)
@@ -557,6 +559,13 @@ mod tests {
         };
         assert_eq!(encode_xapic_ipi(init), Ok((0, 0x000c_c500)));
         assert_eq!(encode_x2apic_ipi(init), Ok(0x000c_c500));
+
+        let stop = IpiCommand {
+            kind: IpiKind::Nmi,
+            target: IpiTarget::AllExcludingSelf,
+        };
+        assert_eq!(encode_xapic_ipi(stop), Ok((0, 0x000c_0400)));
+        assert_eq!(encode_x2apic_ipi(stop), Ok(0x000c_0400));
 
         let startup = IpiCommand {
             kind: IpiKind::Startup { vector: 8 },
