@@ -119,6 +119,18 @@ impl SyscallReturn {
     }
 }
 
+/// Dispatch the syscall operations implemented by the current ABI layer.
+///
+/// This is a pure kernel-side dispatcher; the privileged x86-64 entry stub is
+/// not connected yet. Keeping dispatch semantics independent of CPU state
+/// makes operation numbering and error behavior testable.
+pub fn dispatch_syscall(number: u64, _arguments: SyscallArguments) -> SyscallReturn {
+    match SyscallNumber::try_from(number) {
+        Ok(SyscallNumber::AbiVersion) => SyscallReturn::success(ABI_VERSION_WORD),
+        Err(UnknownSyscall(_)) => SyscallReturn::failure(Errno::NotImplemented),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UserRangeError {
     EmptyRange,
@@ -294,6 +306,20 @@ mod tests {
         assert_eq!(
             SyscallReturn::from_raw((-4096i64) as u64).error_code(),
             None
+        );
+    }
+
+    #[test]
+    fn dispatcher_returns_the_version_or_enosys_for_unknown_numbers() {
+        let args = SyscallArguments::from_registers(9, 8, 7, 6, 5, 4);
+        assert_eq!(
+            dispatch_syscall(SYS_ABI_VERSION, args).raw(),
+            ABI_VERSION_WORD
+        );
+        assert_eq!(ABI_VERSION_WORD >> 32, u64::from(ABI_MAJOR));
+        assert_eq!(
+            dispatch_syscall(u64::MAX, args).error_code(),
+            Some(Errno::NotImplemented as u16)
         );
     }
 
