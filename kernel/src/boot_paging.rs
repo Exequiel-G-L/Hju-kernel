@@ -173,6 +173,21 @@ pub fn map_2m(
     unsafe { egl_kernel::paging::invalidate_page(virtual_address) }
 }
 
+/// Map one 1 GiB page in the active kernel root. This returns
+/// `Unsupported1GiBPage` unless the boot CPU advertises PDPE1GB.
+/// SMP use requires TLB shootdown on every CPU using this root.
+pub fn map_1g(
+    virtual_address: u64,
+    physical_address: u64,
+    flags: PageFlags,
+) -> Result<(), MapError> {
+    let mut active = ACTIVE_MAPPER.lock_irqsave();
+    let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
+    mapper.map_1g(virtual_address, physical_address, flags)?;
+    // SAFETY: the mapper validated this address and this CPU runs at ring 0.
+    unsafe { egl_kernel::paging::invalidate_page(virtual_address) }
+}
+
 /// Remove a page from the active kernel root and invalidate its local TLB entry.
 /// This returns the physical frame; the caller owns deciding when it is reusable.
 /// This bootstrap interface requires a single CPU and interrupts disabled.
@@ -192,6 +207,17 @@ pub fn unmap_2m(virtual_address: u64) -> Result<u64, MapError> {
     let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
     let frame = mapper.unmap_2m(virtual_address)?;
     // SAFETY: the address was validated by unmap_2m and this CPU runs at ring 0.
+    unsafe { egl_kernel::paging::invalidate_page(virtual_address)? };
+    Ok(frame)
+}
+
+/// Remove one 1 GiB mapping from the active kernel root and invalidate its
+/// local TLB entry. SMP use requires TLB shootdown on every CPU using this root.
+pub fn unmap_1g(virtual_address: u64) -> Result<u64, MapError> {
+    let mut active = ACTIVE_MAPPER.lock_irqsave();
+    let mapper = active.as_mut().ok_or(MapError::NoActiveRoot)?;
+    let frame = mapper.unmap_1g(virtual_address)?;
+    // SAFETY: the address was validated by unmap_1g and this CPU runs at ring 0.
     unsafe { egl_kernel::paging::invalidate_page(virtual_address)? };
     Ok(frame)
 }

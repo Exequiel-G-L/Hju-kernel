@@ -12,6 +12,7 @@ use core::{
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const HUGE_2M_PAGE_SIZE: u64 = 1 << 21;
+pub const HUGE_1G_PAGE_SIZE: u64 = 1 << 30;
 const ENTRY_COUNT: usize = 512;
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
@@ -133,6 +134,7 @@ pub enum MapError {
     NotMapped,
     PermissionConflict,
     UnsupportedNx,
+    Unsupported1GiBPage,
     RecursiveMapping,
     UserAddressOutOfRange,
     UnsupportedCacheType,
@@ -168,6 +170,7 @@ pub struct Mapper<M> {
     root: u64,
     physical_bits: u8,
     nx_enabled: bool,
+    one_gib_pages: bool,
     recursive_slots: [u64; 8],
     memory: M,
 }
@@ -212,10 +215,12 @@ impl<M: TableMemory> Mapper<M> {
             return Err(MapError::PhysicalAddressOutOfRange);
         }
         let recursive_slots = find_recursive_slots(&mut memory, root, address_mask, nx_enabled)?;
+        let one_gib_pages = cpu_supports_1g_pages();
         Ok(Self {
             root,
             physical_bits,
             nx_enabled,
+            one_gib_pages,
             recursive_slots,
             memory,
         })
@@ -227,6 +232,10 @@ impl<M: TableMemory> Mapper<M> {
 
     pub const fn nx_enabled(&self) -> bool {
         self.nx_enabled
+    }
+
+    pub const fn supports_1g_pages(&self) -> bool {
+        self.one_gib_pages
     }
 
     /// Select one of the eight PAT entries for a mapped 4 KiB page.
@@ -328,6 +337,7 @@ impl<M: TableMemory> Mapper<M> {
             root: new_root,
             physical_bits,
             nx_enabled,
+            one_gib_pages: cpu_supports_1g_pages(),
             recursive_slots,
             memory,
         })
@@ -494,6 +504,64 @@ impl<M: TableMemory> Mapper<M> {
         Ok(())
     }
 
+    /// Create a 1 GiB huge-page mapping without replacing existing mappings.
+    /// The CPU must advertise the PDPE1GB feature. If the root is active, the
+    /// caller must invalidate the virtual address.
+    pub fn map_1g(
+        &mut self,
+        virtual_address: u64,
+        physical_address: u64,
+        flags: PageFlags,
+    ) -> Result<(), MapError> {
+        let indices = PageIndices::from_virtual(virtual_address)?;
+        self.ensure_not_recursive(indices.pml4)?;
+        if !virtual_address.is_multiple_of(HUGE_1G_PAGE_SIZE)
+            || !physical_address.is_multiple_of(HUGE_1G_PAGE_SIZE)
+        {
+            return Err(MapError::MisalignedAddress);
+        }
+        let address_mask = self.address_mask();
+        if physical_address & !address_mask != 0 {
+            return Err(MapError::PhysicalAddressOutOfRange);
+        }
+        if flags.0 & !LEAF_FLAGS != 0 {
+            return Err(MapError::InvalidFlags);
+        }
+        self.validate_user_address(indices.pml4, flags)?;
+        if flags.contains(PageFlags::NO_EXECUTE) && !self.nx_enabled {
+            return Err(MapError::UnsupportedNx);
+        }
+        if !self.one_gib_pages {
+            return Err(MapError::Unsupported1GiBPage);
+        }
+        match self.translate(virtual_address) {
+            Ok(_) => return Err(MapError::AlreadyMapped),
+            Err(MapError::NotMapped) => {}
+            Err(error) => return Err(error),
+        }
+
+        let user = flags.contains(PageFlags::USER_READ_ONLY);
+        let writable = flags.contains(PageFlags::KERNEL_READ_WRITE);
+        let pdpt = self.ensure_child(
+            self.root,
+            indices.pml4,
+            4,
+            user,
+            writable,
+            HugeSplitMode::PreserveTarget,
+        )?;
+        let table = self.table_ptr(pdpt)?;
+        // SAFETY: TableMemory provides a writable PDPT and the index is below 512.
+        let slot = unsafe { ptr::addr_of_mut!((*table.as_ptr()).entries[indices.pdpt]) };
+        if unsafe { ptr::read_volatile(slot) } & PRESENT != 0 {
+            return Err(MapError::AlreadyMapped);
+        }
+        let entry = physical_address | PRESENT | HUGE_PAGE | flags.0;
+        compiler_fence(Ordering::Release);
+        unsafe { ptr::write_volatile(slot, entry) };
+        Ok(())
+    }
+
     pub fn translate(&mut self, virtual_address: u64) -> Result<Translation, MapError> {
         let indices = PageIndices::from_virtual(virtual_address)?;
         let mask = self.address_mask();
@@ -519,7 +587,10 @@ impl<M: TableMemory> Mapper<M> {
             user &= entry & USER != 0;
             no_execute |= entry & NO_EXECUTE != 0;
             if level == 1 && entry & HUGE_PAGE != 0 {
-                let size = 1u64 << 30;
+                if !self.one_gib_pages {
+                    return Err(MapError::Unsupported1GiBPage);
+                }
+                let size = HUGE_1G_PAGE_SIZE;
                 self.validate_entry_address(entry & !PAGE_SIZE, mask)?;
                 if entry & mask & (size - 1) & !PAGE_SIZE != 0 {
                     return Err(MapError::MalformedTableEntry);
@@ -686,6 +757,50 @@ impl<M: TableMemory> Mapper<M> {
         Ok(physical_base)
     }
 
+    /// Remove one 1 GiB huge-page mapping. Caller must invalidate its address
+    /// if this root is active. Smaller mappings are never removed implicitly.
+    pub fn unmap_1g(&mut self, virtual_address: u64) -> Result<u64, MapError> {
+        let indices = PageIndices::from_virtual(virtual_address)?;
+        self.ensure_not_recursive(indices.pml4)?;
+        if !virtual_address.is_multiple_of(HUGE_1G_PAGE_SIZE) {
+            return Err(MapError::MisalignedAddress);
+        }
+        if !self.one_gib_pages {
+            return Err(MapError::Unsupported1GiBPage);
+        }
+        let mask = self.address_mask();
+        let table = self.table_ptr(self.root)?;
+        // SAFETY: TableMemory provides a valid PML4 and index < 512.
+        let parent_slot = unsafe { ptr::addr_of!((*table.as_ptr()).entries[indices.pml4]) };
+        let parent = unsafe { ptr::read_volatile(parent_slot) };
+        if parent & PRESENT == 0 {
+            return Err(MapError::NotMapped);
+        }
+        if parent & HUGE_PAGE != 0 {
+            return Err(MapError::HugePageConflict);
+        }
+        self.validate_entry_address(parent, mask)?;
+
+        let pdpt = self.table_ptr(parent & mask)?;
+        // SAFETY: index is the PDPT slot for this 1 GiB-aligned VA.
+        let slot = unsafe { ptr::addr_of_mut!((*pdpt.as_ptr()).entries[indices.pdpt]) };
+        let entry = unsafe { ptr::read_volatile(slot) };
+        if entry & PRESENT == 0 {
+            return Err(MapError::NotMapped);
+        }
+        if entry & HUGE_PAGE == 0 {
+            return Err(MapError::HugePageConflict);
+        }
+        self.validate_entry_address(entry & !PAGE_SIZE, mask)?;
+        if entry & mask & (HUGE_1G_PAGE_SIZE - 1) & !PAGE_SIZE != 0 {
+            return Err(MapError::MalformedTableEntry);
+        }
+        let physical_base = entry & mask & !(HUGE_1G_PAGE_SIZE - 1);
+        compiler_fence(Ordering::Release);
+        unsafe { ptr::write_volatile(slot, 0) };
+        Ok(physical_base)
+    }
+
     fn ensure_child(
         &mut self,
         parent: u64,
@@ -743,7 +858,14 @@ impl<M: TableMemory> Mapper<M> {
         split_mode: HugeSplitMode,
     ) -> Result<u64, MapError> {
         let mask = self.address_mask();
-        let huge_size = if level == 3 { 1u64 << 30 } else { 1u64 << 21 };
+        if level == 3 && !self.one_gib_pages {
+            return Err(MapError::Unsupported1GiBPage);
+        }
+        let huge_size = if level == 3 {
+            HUGE_1G_PAGE_SIZE
+        } else {
+            HUGE_2M_PAGE_SIZE
+        };
         self.validate_entry_address(entry & !PAGE_SIZE, mask)?;
         if entry & mask & (huge_size - 1) & !PAGE_SIZE != 0 {
             return Err(MapError::MalformedTableEntry);
@@ -1143,6 +1265,11 @@ pub const fn is_canonical_48(address: u64) -> bool {
     }
 }
 
+fn cpu_supports_1g_pages() -> bool {
+    let max_leaf = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+    max_leaf >= 0x8000_0001 && core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 26) != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,6 +1353,71 @@ mod tests {
         assert_eq!(
             mapper.map_2m(virtual_address, 0x4000_0000, flags),
             Err(MapError::AlreadyMapped)
+        );
+    }
+
+    #[test]
+    fn maps_translates_and_unmaps_a_one_gib_huge_page() {
+        let mut mapper = mapper(true);
+        // The fake page-table memory does not execute the translation, so
+        // enable the feature explicitly to exercise its page-table encoding.
+        mapper.one_gib_pages = true;
+        let virtual_address = 0x8000_0000;
+        let physical_address = 0x4000_0000;
+        let flags = PageFlags::KERNEL_READ_WRITE_NO_EXECUTE;
+        mapper
+            .map_1g(virtual_address, physical_address, flags)
+            .unwrap();
+
+        let translated = mapper.translate(virtual_address + 0x1234_5678).unwrap();
+        assert_eq!(translated.physical_address, physical_address + 0x1234_5678);
+        assert_eq!(translated.page_size, HUGE_1G_PAGE_SIZE);
+        assert!(translated.flags.contains(PageFlags::KERNEL_READ_WRITE));
+        assert!(translated.flags.contains(PageFlags::NO_EXECUTE));
+        assert_eq!(
+            mapper.map_1g(virtual_address, 0x8000_0000, flags),
+            Err(MapError::AlreadyMapped)
+        );
+        assert_eq!(mapper.unmap_1g(virtual_address), Ok(physical_address));
+        assert_eq!(mapper.translate(virtual_address), Err(MapError::NotMapped));
+    }
+
+    #[test]
+    fn one_gib_mappings_validate_alignment_and_cpu_support() {
+        let mut mapper = mapper(true);
+        mapper.one_gib_pages = false;
+        assert_eq!(
+            mapper.map_1g(0x8000_1000, 0x4000_0000, PageFlags::KERNEL_READ_WRITE),
+            Err(MapError::MisalignedAddress)
+        );
+        assert_eq!(
+            mapper.map_1g(0x8000_0000, 0x4000_0000, PageFlags::KERNEL_READ_WRITE),
+            Err(MapError::Unsupported1GiBPage)
+        );
+        mapper.one_gib_pages = true;
+        assert_eq!(
+            mapper.map_1g(0x8000_0000, 1 << 48, PageFlags::KERNEL_READ_WRITE),
+            Err(MapError::PhysicalAddressOutOfRange)
+        );
+        assert_eq!(
+            mapper.map_1g(0x8000_0000, 0x4000_0000, PageFlags::KERNEL_READ_WRITE),
+            Ok(())
+        );
+        assert_eq!(
+            mapper.unmap_1g(0x8000_1000),
+            Err(MapError::MisalignedAddress)
+        );
+    }
+
+    #[test]
+    fn one_gib_leaf_is_rejected_when_cpu_feature_is_absent() {
+        let mut mapper = mapper(true);
+        mapper.one_gib_pages = false;
+        mapper.memory.tables[1].entries[0] = 0x2000 | PRESENT | WRITABLE;
+        mapper.memory.tables[2].entries[2] = 0x4000_0000 | PRESENT | WRITABLE | HUGE_PAGE;
+        assert_eq!(
+            mapper.translate(0x8000_0000),
+            Err(MapError::Unsupported1GiBPage)
         );
     }
 
