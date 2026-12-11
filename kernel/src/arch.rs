@@ -4,7 +4,10 @@ use core::{
     mem::size_of,
     sync::atomic::{AtomicBool, Ordering},
 };
-use egl_kernel::apic::{self, ApicCapabilities, ApicError, ApicState};
+use egl_kernel::apic::{
+    self, ApicCapabilities, ApicError, ApicInitError, ApicState, ApicVersion, LocalApicRegisters,
+    initialize_local_apic as initialize_apic_registers,
+};
 
 global_asm!(
     ".macro HJU_OUT",
@@ -86,6 +89,9 @@ global_asm!(
     "HJU_EXCEPTION 29, 1",
     "HJU_EXCEPTION 30, 1",
     "HJU_EXCEPTION 31, 0",
+    ".global hju_spurious_interrupt",
+    "hju_spurious_interrupt:",
+    "iretq",
     ".global hju_exception_unknown",
     "hju_exception_unknown:",
     "cli",
@@ -263,6 +269,7 @@ static NX_ENABLED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
     fn hju_exception_unknown() -> !;
+    fn hju_spurious_interrupt();
     fn hju_exception_0() -> !;
     fn hju_exception_1() -> !;
     fn hju_exception_2() -> !;
@@ -370,11 +377,16 @@ pub fn init() {
         hju_exception_31,
     ];
     let unknown_handler = hju_exception_unknown as *const () as usize;
+    let spurious_handler = hju_spurious_interrupt as *const () as usize;
     let idt_ptr = core::ptr::addr_of_mut!(IDT).cast::<IdtGate>();
     for vector in 0..256 {
-        let handler = handlers
-            .get(vector)
-            .map_or(unknown_handler, |entry| *entry as *const () as usize);
+        let handler = if vector == 0xff {
+            spurious_handler
+        } else {
+            handlers
+                .get(vector)
+                .map_or(unknown_handler, |entry| *entry as *const () as usize)
+        };
         let ist = match vector {
             2 => 2,  // NMI
             8 => 1,  // double fault
@@ -433,6 +445,147 @@ pub fn local_apic_state() -> Result<ApicState, ApicError> {
         (u64::from(high) << 32) | u64::from(low),
         physical_bits,
     )
+}
+
+/// Enable and initialize a previously validated Local APIC after its xAPIC
+/// MMIO page has been mapped as UC, or use x2APIC MSRs when firmware selected
+/// that mode. Interrupts remain disabled while this is configured.
+///
+/// # Safety
+/// For xAPIC, `madt_address` must be mapped as writable, supervisor UC MMIO in
+/// the active page tables. Caller must run on the BSP with IF clear.
+pub unsafe fn enable_and_initialize_local_apic(
+    state: ApicState,
+    madt_address: u64,
+    enabled_apic_ids: &[u32],
+) -> Result<ApicVersion, ApicInitError> {
+    if madt_address == 0 || !madt_address.is_multiple_of(4096) {
+        return Err(ApicInitError::InvalidBaseAddress);
+    }
+    if !state.bootstrap_processor {
+        return Err(ApicInitError::NotBootstrapProcessor);
+    }
+    if state.mode == apic::ApicMode::XApic && state.physical_base != madt_address {
+        return Err(ApicInitError::InvalidBaseAddress);
+    }
+
+    match state.mode {
+        apic::ApicMode::X2Apic => {
+            let mut registers = X2ApicMsrs;
+            if !enabled_apic_ids.contains(&registers.apic_id()) {
+                return Err(ApicInitError::ApicIdNotInMadt);
+            }
+            initialize_apic_registers(&mut registers, apic::APIC_SPURIOUS_VECTOR)
+        }
+        apic::ApicMode::XApic | apic::ApicMode::Disabled => {
+            if state.mode == apic::ApicMode::Disabled {
+                let physical_bits = crate::boot_paging::physical_address_bits()
+                    .map_err(|_| ApicInitError::InvalidBaseAddress)?;
+                if madt_address >= (1u64 << physical_bits)
+                    || madt_address & !0x0000_0fff_ffff_f000 != 0
+                {
+                    return Err(ApicInitError::InvalidBaseAddress);
+                }
+                let current = read_msr(apic::IA32_APIC_BASE_MSR);
+                let base_mask = 0x0000_0fff_ffff_f000u64;
+                let updated =
+                    (current & !base_mask & !(1 << 11)) | (madt_address & base_mask) | (1 << 11);
+                write_msr(apic::IA32_APIC_BASE_MSR, updated);
+            }
+            // SAFETY: caller guarantees the identity MMIO mapping is live and
+            // writable, and the ACPI address is page aligned.
+            let mut registers = unsafe { XApicMmio::new(madt_address) };
+            if !enabled_apic_ids.contains(&registers.apic_id()) {
+                return Err(ApicInitError::ApicIdNotInMadt);
+            }
+            initialize_apic_registers(&mut registers, apic::APIC_SPURIOUS_VECTOR)
+        }
+    }
+}
+
+struct XApicMmio {
+    base: core::ptr::NonNull<u32>,
+}
+
+impl XApicMmio {
+    /// # Safety
+    /// The supplied address must point to an active xAPIC UC MMIO mapping.
+    unsafe fn new(address: u64) -> Self {
+        Self {
+            base: core::ptr::NonNull::new(address as *mut u32)
+                .expect("aligned xAPIC base is non-null"),
+        }
+    }
+}
+
+impl LocalApicRegisters for XApicMmio {
+    fn read(&mut self, register: u16) -> u32 {
+        debug_assert!(register.is_multiple_of(4) && register < 4096);
+        // SAFETY: construction requires a live, mapped xAPIC page and callers
+        // use aligned architectural register offsets within that page.
+        unsafe { core::ptr::read_volatile(self.base.as_ptr().add(usize::from(register) / 4)) }
+    }
+
+    fn write(&mut self, register: u16, value: u32) {
+        debug_assert!(register.is_multiple_of(4) && register < 4096);
+        // SAFETY: construction requires a live, writable xAPIC page and callers
+        // use aligned architectural register offsets within that page.
+        unsafe {
+            core::ptr::write_volatile(self.base.as_ptr().add(usize::from(register) / 4), value)
+        };
+    }
+
+    fn apic_id(&mut self) -> u32 {
+        self.read(apic::APIC_REG_ID) >> 24
+    }
+}
+
+struct X2ApicMsrs;
+
+impl LocalApicRegisters for X2ApicMsrs {
+    fn read(&mut self, register: u16) -> u32 {
+        debug_assert!(register.is_multiple_of(16));
+        let value = read_msr(0x800 + u32::from(register / 16));
+        value as u32
+    }
+
+    fn write(&mut self, register: u16, value: u32) {
+        debug_assert!(register.is_multiple_of(16));
+        write_msr(0x800 + u32::from(register / 16), u64::from(value));
+    }
+
+    fn apic_id(&mut self) -> u32 {
+        read_msr(0x800 + u32::from(apic::APIC_REG_ID / 16)) as u32
+    }
+}
+
+fn read_msr(register: u32) -> u64 {
+    let low: u32;
+    let high: u32;
+    // SAFETY: callers pass only architectural MSRs supported by CPUID/mode.
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") register,
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack)
+        );
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+fn write_msr(register: u32, value: u64) {
+    // SAFETY: callers pass only architectural writable MSRs supported by CPU.
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") register,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
+            options(nomem, nostack)
+        );
+    }
 }
 
 pub fn table_addresses() -> [u64; 14] {

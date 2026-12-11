@@ -1,8 +1,8 @@
 //! Local APIC capability and firmware-state validation for x86_64.
 //!
-//! This module only decodes architectural state. It does not change APIC mode
-//! or access MMIO, so callers can validate firmware configuration before
-//! installing an interrupt controller driver.
+//! This module decodes architectural state and provides testable Local APIC
+//! setup policy over a register interface. Privileged MSR and MMIO access lives
+//! in the kernel's x86_64 architecture layer.
 
 const CPUID_APIC: u32 = 1 << 9;
 const CPUID_X2APIC: u32 = 1 << 21;
@@ -13,6 +13,94 @@ const APIC_BASE_ENABLE: u64 = 1 << 11;
 const APIC_BASE_DEFINED: u64 =
     APIC_BASE_ADDRESS | APIC_BASE_BSP | APIC_BASE_X2APIC | APIC_BASE_ENABLE;
 pub const IA32_APIC_BASE_MSR: u32 = 0x1b;
+
+pub const APIC_REG_VERSION: u16 = 0x030;
+pub const APIC_REG_ID: u16 = 0x020;
+pub const APIC_REG_TASK_PRIORITY: u16 = 0x080;
+pub const APIC_REG_EOI: u16 = 0x0b0;
+pub const APIC_REG_SPURIOUS_VECTOR: u16 = 0x0f0;
+pub const APIC_REG_ERROR_STATUS: u16 = 0x280;
+pub const APIC_REG_LVT_TIMER: u16 = 0x320;
+pub const APIC_REG_LVT_THERMAL: u16 = 0x330;
+pub const APIC_REG_LVT_PERFORMANCE: u16 = 0x340;
+pub const APIC_REG_LVT_ERROR: u16 = 0x370;
+pub const APIC_SPURIOUS_VECTOR: u8 = 0xff;
+
+const APIC_LVT_MASKED: u32 = 1 << 16;
+const APIC_SVR_SOFTWARE_ENABLE: u32 = 1 << 8;
+const APIC_VERSION_MASK: u32 = 0xff;
+const APIC_MAX_LVT_SHIFT: u32 = 16;
+const APIC_MAX_LVT_MASK: u32 = 0xff;
+const SPURIOUS_VECTOR_MIN: u8 = 32;
+
+pub trait LocalApicRegisters {
+    fn read(&mut self, register: u16) -> u32;
+    fn write(&mut self, register: u16, value: u32);
+    fn apic_id(&mut self) -> u32;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApicInitError {
+    InvalidSpuriousVector,
+    InvalidVersion,
+    InvalidBaseAddress,
+    NotBootstrapProcessor,
+    ApicIdNotInMadt,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ApicVersion {
+    pub version: u8,
+    pub max_lvt_entry: u8,
+    pub apic_id: u32,
+}
+
+/// Put the local APIC into a quiescent software-enabled state while the kernel
+/// keeps IF clear. Timer-like LVT sources without handlers stay masked. LINT0
+/// and LINT1 are preserved because firmware may configure them for NMI.
+pub fn initialize_local_apic<R: LocalApicRegisters>(
+    registers: &mut R,
+    spurious_vector: u8,
+) -> Result<ApicVersion, ApicInitError> {
+    if spurious_vector < SPURIOUS_VECTOR_MIN {
+        return Err(ApicInitError::InvalidSpuriousVector);
+    }
+
+    let version_register = registers.read(APIC_REG_VERSION);
+    let version = (version_register & APIC_VERSION_MASK) as u8;
+    let max_lvt_entry = ((version_register >> APIC_MAX_LVT_SHIFT) & APIC_MAX_LVT_MASK) as u8;
+    if version == 0 || version == u8::MAX {
+        return Err(ApicInitError::InvalidVersion);
+    }
+
+    registers.write(APIC_REG_TASK_PRIORITY, 0);
+    registers.write(APIC_REG_LVT_TIMER, APIC_LVT_MASKED);
+    if max_lvt_entry >= 3 {
+        registers.write(APIC_REG_LVT_PERFORMANCE, APIC_LVT_MASKED);
+    }
+    if max_lvt_entry >= 4 {
+        registers.write(APIC_REG_LVT_THERMAL, APIC_LVT_MASKED);
+    }
+    if max_lvt_entry >= 5 {
+        registers.write(APIC_REG_LVT_ERROR, APIC_LVT_MASKED);
+        // The architectural error status register is cleared by writing zero;
+        // read it back between writes to complete the APIC transaction.
+        registers.write(APIC_REG_ERROR_STATUS, 0);
+        let _ = registers.read(APIC_REG_ERROR_STATUS);
+        registers.write(APIC_REG_ERROR_STATUS, 0);
+        let _ = registers.read(APIC_REG_ERROR_STATUS);
+    }
+    registers.write(
+        APIC_REG_SPURIOUS_VECTOR,
+        u32::from(spurious_vector) | APIC_SVR_SOFTWARE_ENABLE,
+    );
+
+    Ok(ApicVersion {
+        version,
+        max_lvt_entry,
+        apic_id: registers.apic_id(),
+    })
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApicError {
@@ -130,7 +218,10 @@ pub fn validate_madt_address(state: ApicState, madt_address: u64) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::{
-        ApicCapabilities, ApicError, ApicMode, ApicState, decode_apic_state, validate_madt_address,
+        APIC_REG_ERROR_STATUS, APIC_REG_LVT_ERROR, APIC_REG_LVT_PERFORMANCE, APIC_REG_LVT_THERMAL,
+        APIC_REG_LVT_TIMER, APIC_REG_SPURIOUS_VECTOR, APIC_REG_TASK_PRIORITY, APIC_REG_VERSION,
+        ApicCapabilities, ApicError, ApicInitError, ApicMode, ApicState, LocalApicRegisters,
+        decode_apic_state, initialize_local_apic, validate_madt_address,
     };
 
     const APIC: u32 = 1 << 9;
@@ -232,5 +323,152 @@ mod tests {
             decode_apic_state(capabilities(), APIC_BASE | APIC_ENABLE | X2APIC_ENABLE, 36).unwrap();
         assert_eq!(validate_madt_address(x2apic, APIC_BASE), Ok(()));
         assert_eq!(validate_madt_address(x2apic, 0xfec0_0000), Ok(()));
+    }
+
+    #[derive(Default)]
+    struct FakeApic {
+        version: u32,
+        id: u32,
+        writes: std::vec::Vec<(u16, u32)>,
+        reads: std::vec::Vec<u16>,
+    }
+
+    impl LocalApicRegisters for FakeApic {
+        fn read(&mut self, register: u16) -> u32 {
+            self.reads.push(register);
+            if register == APIC_REG_VERSION {
+                self.version
+            } else {
+                0
+            }
+        }
+
+        fn write(&mut self, register: u16, value: u32) {
+            self.writes.push((register, value));
+        }
+
+        fn apic_id(&mut self) -> u32 {
+            self.id
+        }
+    }
+
+    #[test]
+    fn initializes_apic_masks_unhandled_lvt_and_preserves_lint() {
+        let mut apic = FakeApic {
+            version: 0x14 | (5 << 16),
+            id: 0x31,
+            ..FakeApic::default()
+        };
+
+        assert_eq!(
+            initialize_local_apic(&mut apic, 0xff),
+            Ok(super::ApicVersion {
+                version: 0x14,
+                max_lvt_entry: 5,
+                apic_id: 0x31,
+            })
+        );
+        assert_eq!(apic.writes[0], (APIC_REG_TASK_PRIORITY, 0));
+        assert_eq!(apic.writes[1], (APIC_REG_LVT_TIMER, 1 << 16));
+        assert_eq!(apic.writes[2], (APIC_REG_LVT_PERFORMANCE, 1 << 16));
+        assert_eq!(apic.writes[3], (APIC_REG_LVT_THERMAL, 1 << 16));
+        assert_eq!(apic.writes[4], (APIC_REG_LVT_ERROR, 1 << 16));
+        assert_eq!(
+            &apic.writes[5..7],
+            &[(APIC_REG_ERROR_STATUS, 0), (APIC_REG_ERROR_STATUS, 0)]
+        );
+        assert_eq!(apic.writes[7], (APIC_REG_SPURIOUS_VECTOR, 0x1ff));
+        assert_eq!(
+            apic.reads,
+            [
+                APIC_REG_VERSION,
+                APIC_REG_ERROR_STATUS,
+                APIC_REG_ERROR_STATUS
+            ]
+        );
+        assert!(!apic.writes.iter().any(|(register, _)| *register == 0x350)); // LINT0
+        assert!(!apic.writes.iter().any(|(register, _)| *register == 0x360)); // LINT1
+    }
+
+    #[test]
+    fn initializes_older_apic_versions_only_using_supported_lvt_entries() {
+        let mut apic = FakeApic {
+            version: 0x10 | (2 << 16),
+            ..FakeApic::default()
+        };
+        initialize_local_apic(&mut apic, 0xff).unwrap();
+        assert!(
+            !apic
+                .writes
+                .iter()
+                .any(|(register, _)| *register == APIC_REG_LVT_PERFORMANCE)
+        );
+        assert!(
+            !apic
+                .writes
+                .iter()
+                .any(|(register, _)| *register == APIC_REG_LVT_THERMAL)
+        );
+        assert!(
+            !apic
+                .writes
+                .iter()
+                .any(|(register, _)| *register == APIC_REG_LVT_ERROR)
+        );
+        assert_eq!(
+            apic.writes
+                .iter()
+                .filter(|(register, _)| *register == APIC_REG_LVT_TIMER)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn initializes_performance_and_thermal_lvt_at_their_architectural_limits() {
+        for (max_lvt, performance, thermal) in [(3, true, false), (4, true, true)] {
+            let mut apic = FakeApic {
+                version: 0x14 | (max_lvt << 16),
+                ..FakeApic::default()
+            };
+            initialize_local_apic(&mut apic, 0xff).unwrap();
+            assert_eq!(
+                apic.writes
+                    .iter()
+                    .any(|(register, _)| *register == APIC_REG_LVT_PERFORMANCE),
+                performance
+            );
+            assert_eq!(
+                apic.writes
+                    .iter()
+                    .any(|(register, _)| *register == APIC_REG_LVT_THERMAL),
+                thermal
+            );
+            assert!(
+                !apic
+                    .writes
+                    .iter()
+                    .any(|(register, _)| *register == APIC_REG_LVT_ERROR)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_spurious_vector_and_apic_version() {
+        let mut apic = FakeApic::default();
+        assert_eq!(
+            initialize_local_apic(&mut apic, 31),
+            Err(ApicInitError::InvalidSpuriousVector)
+        );
+        apic.version = 0;
+        assert_eq!(
+            initialize_local_apic(&mut apic, 0xff),
+            Err(ApicInitError::InvalidVersion)
+        );
+        apic.version = 0xff;
+        assert_eq!(
+            initialize_local_apic(&mut apic, 0xff),
+            Err(ApicInitError::InvalidVersion)
+        );
     }
 }

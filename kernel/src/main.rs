@@ -186,6 +186,9 @@ fn activate_kernel_root(
     boot_info: *const BootInfo,
     info: &BootInfo,
 ) -> Result<(u64, u64), MapError> {
+    let mut apic_startup = None;
+    let mut enabled_apic_ids = [u32::MAX; acpi::MAX_MADT_PROCESSORS];
+    let mut enabled_apic_count = 0usize;
     if info.flags & BOOT_INFO_HAS_ACPI_RSDP != 0 {
         match discover_acpi_madt(&mut prepared, info) {
             Ok(Some(madt)) => {
@@ -196,6 +199,12 @@ fn activate_kernel_root(
                 serial::write(b"\r\nACPI I/O APICs: ");
                 serial::write_u64(madt.io_apics as u64);
                 serial::write(b"\r\n");
+                for processor in madt.processor_entries() {
+                    if processor.flags & 1 != 0 {
+                        enabled_apic_ids[enabled_apic_count] = processor.apic_id;
+                        enabled_apic_count += 1;
+                    }
+                }
                 match arch::local_apic_state() {
                     Ok(state) => {
                         serial::write(b"CPU Local APIC mode: ");
@@ -207,7 +216,9 @@ fn activate_kernel_root(
                             b"no"
                         });
                         serial::write(b"\r\n");
-                        if state.mode == apic::ApicMode::XApic {
+                        if state.mode == apic::ApicMode::X2Apic {
+                            apic_startup = Some((state, madt.local_apic_address));
+                        } else {
                             serial::write(b"CPU Local APIC physical base: 0x");
                             serial::write_hex(state.physical_base);
                             serial::write(b"\r\n");
@@ -217,22 +228,16 @@ fn activate_kernel_root(
                                     madt.local_apic_address,
                                     PAGE_SIZE,
                                 ) {
-                                    Ok(true) => match memory::range_overlaps_conventional_memory(
-                                        info,
-                                        madt.local_apic_address,
-                                        PAGE_SIZE,
-                                    ) {
-                                        Ok(false) => match boot_paging::uncacheable_pat_index() {
+                                    Ok(true) => match boot_paging::uncacheable_pat_index() {
                                         Ok(pat_index) => match prepared.map_mmio_identity(
                                             madt.local_apic_address,
                                             pat_index,
                                         ) {
                                             Ok(address) => {
-                                                serial::write(
-                                                    b"Local APIC MMIO mapped UC at: 0x",
-                                                );
+                                                serial::write(b"Local APIC MMIO mapped UC at: 0x");
                                                 serial::write_hex(address);
                                                 serial::write(b"\r\n");
+                                                apic_startup = Some((state, madt.local_apic_address));
                                             }
                                             Err(_) => serial::write(
                                                 b"Local APIC MMIO mapping rejected or unavailable\r\n",
@@ -241,16 +246,9 @@ fn activate_kernel_root(
                                         Err(_) => serial::write(
                                             b"Local APIC MMIO skipped: no UC PAT entry\r\n",
                                         ),
-                                        },
-                                        Ok(true) => serial::write(
-                                            b"Local APIC MMIO rejected: address overlaps conventional RAM\r\n",
-                                        ),
-                                        Err(_) => serial::write(
-                                            b"Local APIC MMIO skipped: invalid UEFI memory map\r\n",
-                                        ),
                                     },
                                     Ok(false) => serial::write(
-                                        b"Local APIC MMIO skipped: UEFI does not mark it as MMIO\r\n",
+                                        b"Local APIC MMIO skipped: UEFI does not identify this page as exclusive MMIO\r\n",
                                     ),
                                     Err(_) => serial::write(
                                         b"Local APIC MMIO skipped: invalid UEFI memory map\r\n",
@@ -324,6 +322,29 @@ fn activate_kernel_root(
     critical[24..26].copy_from_slice(&heap_addresses());
     critical[26..28].copy_from_slice(&allocator_addresses());
     let root = prepared.activate(&critical)?;
+    if let Some((state, local_apic_address)) = apic_startup {
+        // SAFETY: IF is clear, ACPI marked this CPU as BSP, xAPIC's identity
+        // page (when needed) is active as UC MMIO, and the expected enabled
+        // APIC IDs came from the validated MADT.
+        match unsafe {
+            arch::enable_and_initialize_local_apic(
+                state,
+                local_apic_address,
+                &enabled_apic_ids[..enabled_apic_count],
+            )
+        } {
+            Ok(version) => {
+                serial::write(b"Local APIC initialized; APIC ID: ");
+                serial::write_u64(u64::from(version.apic_id));
+                serial::write(b"; version: ");
+                serial::write_u64(u64::from(version.version));
+                serial::write(b"; max LVT: ");
+                serial::write_u64(u64::from(version.max_lvt_entry));
+                serial::write(b"\r\n");
+            }
+            Err(_) => serial::write(b"Local APIC initialization rejected or failed\r\n"),
+        }
+    }
     Ok((source_root, root))
 }
 
