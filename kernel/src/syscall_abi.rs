@@ -187,6 +187,8 @@ impl UserAddressRange {
 pub enum UserContextError {
     InstructionPointerOutsideUserRange,
     StackPointerOutsideUserRange,
+    InvalidCodeSelector,
+    InvalidStackSelector,
     InvalidRflags,
 }
 
@@ -206,7 +208,7 @@ pub struct UserReturnState {
 
 /// Five-word IRETQ frame for entering a validated 64-bit ring-3 context.
 /// Place these fields in this exact order on the current kernel stack.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(C)]
 pub struct UserIretFrame {
     pub instruction_pointer: u64,
@@ -214,6 +216,59 @@ pub struct UserIretFrame {
     pub rflags: u64,
     pub stack_pointer: u64,
     pub stack_segment: u64,
+}
+
+/// Register save area expected by a future x86-64 SYSCALL entry stub.
+///
+/// Fields are ordered from the top of the saved kernel stack. The first 15
+/// words are general-purpose registers; the trailing five words are the
+/// IRETQ frame. The entry stub must save these fields in exactly this order.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct SyscallFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rbp: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rbx: u64,
+    pub rax: u64,
+    pub user: UserIretFrame,
+}
+
+impl SyscallFrame {
+    pub const fn arguments(&self) -> SyscallArguments {
+        SyscallArguments::from_registers(self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9)
+    }
+
+    pub fn dispatch(&mut self) -> SyscallReturn {
+        let result = dispatch_syscall(self.rax, self.arguments());
+        self.rax = result.raw();
+        result
+    }
+
+    pub fn validated_user_return(&self) -> Result<UserReturnState, UserContextError> {
+        if self.user.code_segment != u64::from(USER_CODE_SELECTOR) {
+            return Err(UserContextError::InvalidCodeSelector);
+        }
+        if self.user.stack_segment != u64::from(USER_DATA_SELECTOR) {
+            return Err(UserContextError::InvalidStackSelector);
+        }
+        UserReturnState {
+            instruction_pointer: self.user.instruction_pointer,
+            stack_pointer: self.user.stack_pointer,
+            rflags: self.user.rflags,
+        }
+        .validate()
+    }
 }
 
 const RFLAGS_FIXED_ONE: u64 = 1 << 1;
@@ -377,6 +432,56 @@ mod tests {
             }
             .iret_frame(),
             Err(UserContextError::StackPointerOutsideUserRange)
+        );
+    }
+
+    #[test]
+    fn syscall_frame_layout_maps_register_arguments_and_validates_iret_selectors() {
+        assert_eq!(core::mem::size_of::<SyscallFrame>(), 160);
+        assert_eq!(core::mem::align_of::<SyscallFrame>(), 8);
+        assert_eq!(core::mem::offset_of!(SyscallFrame, r15), 0);
+        assert_eq!(core::mem::offset_of!(SyscallFrame, rax), 112);
+        assert_eq!(core::mem::offset_of!(SyscallFrame, user), 120);
+
+        let mut frame = SyscallFrame {
+            rax: SYS_ABI_VERSION,
+            rdi: 1,
+            rsi: 2,
+            rdx: 3,
+            r10: 4,
+            r8: 5,
+            r9: 6,
+            user: UserIretFrame {
+                instruction_pointer: 0x400000,
+                code_segment: u64::from(USER_CODE_SELECTOR),
+                rflags: RFLAGS_FIXED_ONE | (1 << 9),
+                stack_pointer: 0x700000,
+                stack_segment: u64::from(USER_DATA_SELECTOR),
+            },
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            frame.arguments(),
+            SyscallArguments::from_registers(1, 2, 3, 4, 5, 6)
+        );
+        assert_eq!(
+            frame.validated_user_return().unwrap().instruction_pointer,
+            0x400000
+        );
+        assert_eq!(frame.dispatch().raw(), ABI_VERSION_WORD);
+        assert_eq!(frame.rax, ABI_VERSION_WORD);
+
+        let mut bad_code = frame;
+        bad_code.user.code_segment = 0x23;
+        assert_eq!(
+            bad_code.validated_user_return(),
+            Err(UserContextError::InvalidCodeSelector)
+        );
+        let mut bad_stack = frame;
+        bad_stack.user.stack_segment = 0x23;
+        assert_eq!(
+            bad_stack.validated_user_return(),
+            Err(UserContextError::InvalidStackSelector)
         );
     }
 
