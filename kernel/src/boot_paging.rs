@@ -134,6 +134,28 @@ pub struct PreparedRoot {
 }
 
 impl PreparedRoot {
+    /// Physical root frame that will be installed when this prepared root is
+    /// activated. AP trampoline code requires this to fit in its 32-bit stage.
+    pub fn root_frame(&self) -> u64 {
+        self.mapper.root_frame()
+    }
+
+    /// Check that one page is writable and identity-mapped while the current
+    /// firmware root is still active, so early boot code may initialize it.
+    pub fn validate_writable_identity_page(&mut self, address: u64) -> Result<(), MapError> {
+        if !address.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::MisalignedAddress);
+        }
+        let translation = self.mapper.translate(address)?;
+        if translation.physical_address != address {
+            return Err(MapError::NonIdentityMapping);
+        }
+        if !translation.flags.contains(PageFlags::KERNEL_READ_WRITE) {
+            return Err(MapError::InvalidFlags);
+        }
+        Ok(())
+    }
+
     /// Reserve one empty upper-half PML4 slot for future heap mappings.
     /// Call after constructing the physical direct map so this slot cannot
     /// overlap a ConventionalMemory alias.

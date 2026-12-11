@@ -259,6 +259,8 @@ global_asm!(
     "jmp 2b",
 );
 
+global_asm!(include_str!("ap_trampoline.S"));
+
 #[repr(C, packed)]
 struct TablePointer {
     limit: u16,
@@ -333,6 +335,10 @@ pub enum ApArchitectureError {
     AllocationFailed,
     StateUnavailable,
     IncompatibleNxSupport,
+    InvalidTrampolineAddress,
+    TrampolineTooLarge,
+    KernelRootAbove4GiB,
+    LocalApicUnavailable,
 }
 
 static AP_INTERRUPT_STATES: [AtomicU64; smp::MAX_CPUS] =
@@ -357,6 +363,7 @@ static mut IRQ_STACK: CpuStack = CpuStack([0; STACK_SIZE]);
 static NX_ENABLED: AtomicBool = AtomicBool::new(false);
 static LOCAL_APIC_EOI_MODE: AtomicU8 = AtomicU8::new(0);
 static LOCAL_APIC_EOI_BASE: AtomicU64 = AtomicU64::new(0);
+static LOCAL_APIC_PHYSICAL_BASE: AtomicU64 = AtomicU64::new(0);
 static INTERRUPT_COUNTS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 const LOCAL_APIC_EOI_XAPIC: u8 = 1;
 const LOCAL_APIC_EOI_X2APIC: u8 = 2;
@@ -365,6 +372,19 @@ const X2APIC_ID_MSR: u32 = 0x802;
 const MAX_XAPIC_IPI_POLLS: usize = 1_000_000;
 
 unsafe extern "C" {
+    static hju_ap_trampoline_start: u8;
+    static hju_ap_trampoline_end: u8;
+    static hju_ap_trampoline_gdt: u8;
+    static hju_ap_trampoline_gdtr: u8;
+    static hju_ap_trampoline_long_mode: u8;
+    static hju_ap_trampoline_lm_far: u8;
+    static hju_ap_trampoline_apic_mode: u8;
+    static hju_ap_trampoline_apic_base: u8;
+    static hju_ap_trampoline_cr3: u8;
+    static hju_ap_trampoline_nx_enabled: u8;
+    static hju_ap_trampoline_entry_pointer: u8;
+    static hju_ap_trampoline_mailbox_pointer: u8;
+    fn hju_ap_entry(index: u64) -> !;
     fn hju_exception_unknown() -> !;
     fn hju_spurious_interrupt();
     static hju_irq_stub_table: [usize; 223];
@@ -649,6 +669,241 @@ pub fn nx_enabled() -> bool {
     NX_ENABLED.load(Ordering::Acquire)
 }
 
+/// Return the invariant TSC frequency from CPUID.15h only when the processor
+/// exposes its crystal rate and ratio. AP startup stays disabled without this
+/// exact source instead of guessing from the nominal core frequency.
+pub fn invariant_tsc_frequency_hz() -> Option<u64> {
+    let max_extended = __cpuid(0x8000_0000).eax;
+    if max_extended < 0x8000_0007 || __cpuid(0x8000_0007).edx & (1 << 8) == 0 {
+        return None;
+    }
+    let max_basic = __cpuid(0).eax;
+    if max_basic < 0x15 {
+        return None;
+    }
+    let ratio = __cpuid(0x15);
+    if ratio.eax == 0 || ratio.ebx == 0 || ratio.ecx == 0 {
+        return None;
+    }
+    let frequency = u64::from(ratio.ecx)
+        .checked_mul(u64::from(ratio.ebx))?
+        .checked_div(u64::from(ratio.eax))?;
+    (frequency != 0).then_some(frequency)
+}
+
+pub fn tsc_ticks_for_microseconds(frequency_hz: u64, microseconds: u64) -> Option<u64> {
+    let ticks = u128::from(frequency_hz)
+        .checked_mul(u128::from(microseconds))?
+        .div_ceil(1_000_000);
+    u64::try_from(ticks).ok().filter(|ticks| *ticks != 0)
+}
+
+pub fn wait_for_tsc_ticks(ticks: u64) {
+    let start = read_tsc_for_startup();
+    while read_tsc_for_startup().wrapping_sub(start) < ticks {
+        core::hint::spin_loop();
+    }
+}
+
+pub fn read_tsc_for_startup() -> u64 {
+    let low: u32;
+    let high: u32;
+    // SAFETY: RDTSC is available in the x86_64 execution environment. LFENCE
+    // orders the read after preceding memory publication to a startup target.
+    unsafe {
+        asm!(
+            "lfence",
+            "rdtsc",
+            out("eax") low,
+            out("edx") high,
+            options(nostack)
+        );
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+/// Copy and relocate the real-mode AP trampoline into the loader's SIPI page.
+/// The caller must have verified that `physical_address` is identity-mapped
+/// and writable in the currently active firmware root; the page must be
+/// protected read-only/executable in the prepared kernel root before APs start.
+///
+/// # Safety
+/// `physical_address` must identify a live, writable, identity-mapped page.
+pub unsafe fn stage_ap_trampoline(
+    physical_address: u64,
+    kernel_root: u64,
+    nx_enabled: bool,
+    apic_mode: apic::ApicMode,
+    apic_base: u64,
+) -> Result<(), ApArchitectureError> {
+    if !(0x1000..=0x000F_F000).contains(&physical_address) || !physical_address.is_multiple_of(4096)
+    {
+        return Err(ApArchitectureError::InvalidTrampolineAddress);
+    }
+    if kernel_root > u64::from(u32::MAX) || !kernel_root.is_multiple_of(4096) {
+        return Err(ApArchitectureError::KernelRootAbove4GiB);
+    }
+    let mode = match apic_mode {
+        apic::ApicMode::XApic => 1u32,
+        apic::ApicMode::X2Apic => 2u32,
+        apic::ApicMode::Disabled => return Err(ApArchitectureError::LocalApicUnavailable),
+    };
+    if apic_mode == apic::ApicMode::XApic
+        && (apic_base == 0 || apic_base > u64::from(u32::MAX) || !apic_base.is_multiple_of(4096))
+    {
+        return Err(ApArchitectureError::LocalApicUnavailable);
+    }
+
+    let start = core::ptr::addr_of!(hju_ap_trampoline_start) as usize;
+    let end = core::ptr::addr_of!(hju_ap_trampoline_end) as usize;
+    let length = end
+        .checked_sub(start)
+        .ok_or(ApArchitectureError::TrampolineTooLarge)?;
+    if length == 0 || length > 4096 {
+        return Err(ApArchitectureError::TrampolineTooLarge);
+    }
+    let gdt_offset =
+        trampoline_symbol_offset(core::ptr::addr_of!(hju_ap_trampoline_gdt), start, length)?;
+    let long_mode_offset = trampoline_symbol_offset(
+        core::ptr::addr_of!(hju_ap_trampoline_long_mode),
+        start,
+        length,
+    )?;
+
+    // SAFETY: caller guarantees the destination page is writable and the
+    // linker symbols delimit the immutable trampoline byte template.
+    unsafe {
+        core::ptr::copy_nonoverlapping(start as *const u8, physical_address as *mut u8, length);
+        patch_trampoline_field(
+            physical_address,
+            start,
+            length,
+            core::ptr::addr_of!(hju_ap_trampoline_gdtr)
+                .cast::<u8>()
+                .wrapping_add(2),
+            u32::try_from(
+                physical_address
+                    .checked_add(gdt_offset as u64)
+                    .ok_or(ApArchitectureError::InvalidTrampolineAddress)?,
+            )
+            .map_err(|_| ApArchitectureError::InvalidTrampolineAddress)?,
+        )?;
+        patch_trampoline_field(
+            physical_address,
+            start,
+            length,
+            core::ptr::addr_of!(hju_ap_trampoline_gdt)
+                .cast::<u8>()
+                .wrapping_add(8),
+            trampoline_code32_descriptor(physical_address),
+        )?;
+        patch_trampoline_field(
+            physical_address,
+            start,
+            length,
+            core::ptr::addr_of!(hju_ap_trampoline_lm_far).cast::<u8>(),
+            u32::try_from(
+                physical_address
+                    .checked_add(long_mode_offset as u64)
+                    .ok_or(ApArchitectureError::InvalidTrampolineAddress)?,
+            )
+            .map_err(|_| ApArchitectureError::InvalidTrampolineAddress)?,
+        )?;
+        patch_trampoline_field(
+            physical_address,
+            start,
+            length,
+            core::ptr::addr_of!(hju_ap_trampoline_apic_mode).cast::<u8>(),
+            mode,
+        )?;
+        patch_trampoline_field(
+            physical_address,
+            start,
+            length,
+            core::ptr::addr_of!(hju_ap_trampoline_apic_base).cast::<u8>(),
+            u32::try_from(apic_base).map_err(|_| ApArchitectureError::LocalApicUnavailable)?,
+        )?;
+        patch_trampoline_field(
+            physical_address,
+            start,
+            length,
+            core::ptr::addr_of!(hju_ap_trampoline_cr3).cast::<u8>(),
+            kernel_root as u32,
+        )?;
+        patch_trampoline_field(
+            physical_address,
+            start,
+            length,
+            core::ptr::addr_of!(hju_ap_trampoline_nx_enabled).cast::<u8>(),
+            u32::from(nx_enabled),
+        )?;
+        patch_trampoline_field(
+            physical_address,
+            start,
+            length,
+            core::ptr::addr_of!(hju_ap_trampoline_entry_pointer).cast::<u8>(),
+            hju_ap_entry as *const () as u64,
+        )?;
+        patch_trampoline_field(
+            physical_address,
+            start,
+            length,
+            core::ptr::addr_of!(hju_ap_trampoline_mailbox_pointer).cast::<u8>(),
+            core::ptr::addr_of!(smp::AP_STARTUP_MAILBOX) as u64,
+        )?;
+        asm!("mfence", options(nostack, preserves_flags));
+    }
+    Ok(())
+}
+
+unsafe fn patch_trampoline_field<T: Copy>(
+    destination: u64,
+    section_start: usize,
+    section_length: usize,
+    symbol: *const u8,
+    value: T,
+) -> Result<(), ApArchitectureError> {
+    let offset = symbol
+        .addr()
+        .checked_sub(section_start)
+        .filter(|offset| {
+            offset
+                .checked_add(size_of::<T>())
+                .is_some_and(|end| end <= section_length)
+        })
+        .ok_or(ApArchitectureError::TrampolineTooLarge)?;
+    // SAFETY: caller verified the destination page and every patch symbol is
+    // within the linker-delimited trampoline template.
+    unsafe {
+        (destination as *mut u8)
+            .add(offset)
+            .cast::<T>()
+            .write_unaligned(value);
+    }
+    Ok(())
+}
+
+fn trampoline_symbol_offset(
+    symbol: *const u8,
+    section_start: usize,
+    section_length: usize,
+) -> Result<usize, ApArchitectureError> {
+    symbol
+        .addr()
+        .checked_sub(section_start)
+        .filter(|offset| *offset < section_length)
+        .ok_or(ApArchitectureError::TrampolineTooLarge)
+}
+
+fn trampoline_code32_descriptor(base: u64) -> u64 {
+    0x0fff
+        | ((base & 0xffff) << 16)
+        | (((base >> 16) & 0xff) << 32)
+        | (0x9a << 40)
+        | (0x4 << 52)
+        | (((base >> 24) & 0xff) << 56)
+}
+
 /// Return the number of external interrupt entries observed for a vector.
 pub fn interrupt_count(vector: u8) -> u64 {
     INTERRUPT_COUNTS[usize::from(vector)].load(Ordering::Relaxed)
@@ -778,6 +1033,7 @@ pub unsafe fn enable_and_initialize_local_apic(
             }
             let version = initialize_apic_registers(&mut registers, apic::APIC_SPURIOUS_VECTOR)?;
             LOCAL_APIC_EOI_BASE.store(0, Ordering::Relaxed);
+            LOCAL_APIC_PHYSICAL_BASE.store(madt_address, Ordering::Relaxed);
             LOCAL_APIC_EOI_MODE.store(LOCAL_APIC_EOI_X2APIC, Ordering::Release);
             Ok(version)
         }
@@ -804,9 +1060,78 @@ pub unsafe fn enable_and_initialize_local_apic(
             }
             let version = initialize_apic_registers(&mut registers, apic::APIC_SPURIOUS_VECTOR)?;
             LOCAL_APIC_EOI_BASE.store(madt_address, Ordering::Relaxed);
+            LOCAL_APIC_PHYSICAL_BASE.store(madt_address, Ordering::Relaxed);
             LOCAL_APIC_EOI_MODE.store(LOCAL_APIC_EOI_XAPIC, Ordering::Release);
             Ok(version)
         }
+    }
+}
+
+/// Enable the same Local APIC mode selected on the BSP and initialize this AP's
+/// local registers. The trampoline mailbox APIC ID is checked before the CPU is
+/// allowed to publish itself online.
+///
+/// # Safety
+/// The caller must be an AP with interrupts disabled, and the xAPIC MMIO page
+/// must be mapped writable, supervisor and UC in the active shared root.
+#[allow(dead_code)] // Called by the AP Rust entry after the trampoline is staged.
+pub unsafe fn enable_and_initialize_application_processor_local_apic(
+    expected_apic_id: u32,
+) -> Result<ApicVersion, ApicInitError> {
+    let madt_address = LOCAL_APIC_PHYSICAL_BASE.load(Ordering::Acquire);
+    if madt_address == 0 || !madt_address.is_multiple_of(4096) {
+        return Err(ApicInitError::InvalidBaseAddress);
+    }
+    if LOCAL_APIC_EOI_MODE.load(Ordering::Acquire) == 0 {
+        return Err(ApicInitError::ApicModeUnsupported);
+    }
+    let leaf1 = __cpuid(1);
+    let capabilities = ApicCapabilities::from_cpuid_leaf1(leaf1.ecx, leaf1.edx);
+    if !capabilities.local_apic {
+        return Err(ApicInitError::ApicModeUnsupported);
+    }
+    let current_base = read_msr(apic::IA32_APIC_BASE_MSR);
+    if current_base & (1 << 8) != 0 {
+        return Err(ApicInitError::NotApplicationProcessor);
+    }
+
+    match LOCAL_APIC_EOI_MODE.load(Ordering::Acquire) {
+        LOCAL_APIC_EOI_X2APIC => {
+            if !capabilities.x2apic {
+                return Err(ApicInitError::ApicModeUnsupported);
+            }
+            write_msr(
+                apic::IA32_APIC_BASE_MSR,
+                current_base | (1 << 10) | (1 << 11),
+            );
+            let mut registers = X2ApicMsrs;
+            if registers.apic_id() != expected_apic_id {
+                return Err(ApicInitError::ApicIdNotInMadt);
+            }
+            initialize_apic_registers(&mut registers, apic::APIC_SPURIOUS_VECTOR)
+        }
+        LOCAL_APIC_EOI_XAPIC => {
+            let physical_bits = crate::boot_paging::physical_address_bits()
+                .map_err(|_| ApicInitError::InvalidBaseAddress)?;
+            let base_mask = 0x0000_0fff_ffff_f000u64;
+            if madt_address >= (1u64 << physical_bits)
+                || madt_address & !base_mask != 0
+                || current_base & (1 << 10) != 0
+            {
+                return Err(ApicInitError::ApicModeUnsupported);
+            }
+            let updated =
+                (current_base & !base_mask & !(1 << 11)) | (madt_address & base_mask) | (1 << 11);
+            write_msr(apic::IA32_APIC_BASE_MSR, updated);
+            // SAFETY: caller guarantees the identity MMIO page is live, UC and
+            // writable in the active shared address space.
+            let mut registers = unsafe { XApicMmio::new(madt_address) };
+            if registers.apic_id() != expected_apic_id {
+                return Err(ApicInitError::ApicIdNotInMadt);
+            }
+            initialize_apic_registers(&mut registers, apic::APIC_SPURIOUS_VECTOR)
+        }
+        _ => Err(ApicInitError::ApicModeUnsupported),
     }
 }
 
@@ -881,6 +1206,14 @@ pub fn current_local_apic_id() -> Result<u32, IpiSendError> {
         }
         LOCAL_APIC_EOI_X2APIC => Ok(read_msr(X2APIC_ID_MSR) as u32),
         _ => Err(IpiSendError::LocalApicUnavailable),
+    }
+}
+
+pub fn configured_local_apic_mode() -> Option<apic::ApicMode> {
+    match LOCAL_APIC_EOI_MODE.load(Ordering::Acquire) {
+        LOCAL_APIC_EOI_XAPIC => Some(apic::ApicMode::XApic),
+        LOCAL_APIC_EOI_X2APIC => Some(apic::ApicMode::X2Apic),
+        _ => None,
     }
 }
 

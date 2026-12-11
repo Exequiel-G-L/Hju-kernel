@@ -66,6 +66,56 @@ pub struct OnlineCpu {
     pub apic_id: u32,
 }
 
+/// Single-target handoff between the BSP trampoline and the AP Rust entry.
+/// The BSP serializes launches and waits for each slot to become online before
+/// reusing the mailbox. All fields are native-width atomics for alignment and
+/// publication ordering; the assembly trampoline reads the three u64 words.
+#[repr(C, align(8))]
+pub struct ApStartupMailbox {
+    cpu_index: AtomicU64,
+    apic_id: AtomicU64,
+    stack_top: AtomicU64,
+}
+
+const _: () = assert!(core::mem::offset_of!(ApStartupMailbox, cpu_index) == 0);
+const _: () = assert!(core::mem::offset_of!(ApStartupMailbox, apic_id) == 8);
+const _: () = assert!(core::mem::offset_of!(ApStartupMailbox, stack_top) == 16);
+
+impl ApStartupMailbox {
+    pub const fn new() -> Self {
+        Self {
+            cpu_index: AtomicU64::new(u64::MAX),
+            apic_id: AtomicU64::new(u64::MAX),
+            stack_top: AtomicU64::new(0),
+        }
+    }
+
+    /// Publish one AP's validated registry identity and private entry stack.
+    pub fn publish(&self, index: usize, apic_id: u32, stack_top: u64) {
+        self.cpu_index.store(u64::MAX, Ordering::Relaxed);
+        self.apic_id.store(u64::from(apic_id), Ordering::Relaxed);
+        self.stack_top.store(stack_top, Ordering::Relaxed);
+        self.cpu_index.store(index as u64, Ordering::Release);
+    }
+
+    pub fn matches(&self, index: usize, apic_id: u32) -> bool {
+        self.cpu_index.load(Ordering::Acquire) == index as u64
+            && self.apic_id.load(Ordering::Relaxed) == u64::from(apic_id)
+    }
+
+    pub fn stack_top(&self) -> u64 {
+        self.stack_top.load(Ordering::Acquire)
+    }
+}
+
+impl Default for ApStartupMailbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub static AP_STARTUP_MAILBOX: ApStartupMailbox = ApStartupMailbox::new();
+
 impl CpuRegistry {
     pub const fn new() -> Self {
         Self {
@@ -560,9 +610,25 @@ pub static TLB_SHOOTDOWN: TlbShootdown = TlbShootdown::new();
 #[cfg(test)]
 mod tests {
     use super::{
-        CpuRegistry, CpuRegistryError, CpuState, MAX_CPUS, OnlineCpu, TLB_SHOOTDOWN, TlbShootdown,
-        TlbShootdownError,
+        ApStartupMailbox, CpuRegistry, CpuRegistryError, CpuState, MAX_CPUS, OnlineCpu,
+        TLB_SHOOTDOWN, TlbShootdown, TlbShootdownError,
     };
+
+    #[test]
+    fn ap_startup_mailbox_publishes_a_single_validated_target() {
+        let mailbox = ApStartupMailbox::new();
+        assert!(!mailbox.matches(3, 17));
+        mailbox.publish(3, 17, 0xffff_8000_0000_4000);
+        assert!(mailbox.matches(3, 17));
+        assert!(!mailbox.matches(2, 17));
+        assert!(!mailbox.matches(3, 18));
+        assert_eq!(mailbox.stack_top(), 0xffff_8000_0000_4000);
+
+        mailbox.publish(4, 19, 0xffff_8000_0000_8000);
+        assert!(!mailbox.matches(3, 17));
+        assert!(mailbox.matches(4, 19));
+        assert_eq!(mailbox.stack_top(), 0xffff_8000_0000_8000);
+    }
 
     #[test]
     fn publishes_inventory_and_tracks_ap_startup_transitions() {

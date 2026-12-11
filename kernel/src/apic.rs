@@ -116,6 +116,8 @@ pub enum ApicInitError {
     InvalidVersion,
     InvalidBaseAddress,
     NotBootstrapProcessor,
+    NotApplicationProcessor,
+    ApicModeUnsupported,
     ApicIdNotInMadt,
 }
 

@@ -38,6 +38,17 @@ static HEAP_GROWTH: SpinMutex<HeapGrowthState> = SpinMutex::new(HeapGrowthState 
 const HEAP_VIRTUAL_WINDOW_SIZE: u64 = 1 << 39;
 const LARGE_PAGE_SIZE: u64 = 1 << 21;
 const LARGE_PAGE_FRAME_COUNT: u64 = LARGE_PAGE_SIZE / PAGE_SIZE;
+// Enable only after the assembled trampoline and INIT/SIPI path pass the final
+// multi-CPU QEMU/OVMF boot check; keep normal boots on the validated BSP path.
+const AP_STARTUP_ENABLED: bool = false;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApStartupError {
+    NoReliableInvariantTsc,
+    TimingOverflow,
+    InvalidTrampolineVector,
+    InvalidApicDestination,
+}
 
 unsafe impl GlobalAlloc for KernelGlobalAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -336,6 +347,68 @@ fn idle() -> ! {
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "sysv64" fn hju_ap_entry(cpu_index: u64) -> ! {
+    // The trampoline enters long mode with interrupts disabled, the private
+    // stack selected by the BSP mailbox, and CR3 set to the kernel root.
+    unsafe { asm!("cli", "cld", options(nomem, nostack)) };
+    let Ok(index) = usize::try_from(cpu_index) else {
+        arch::stop_all_cpus();
+    };
+    let Some(expected_apic_id) = smp::CPU_REGISTRY.apic_id(index) else {
+        arch::stop_all_cpus();
+    };
+    if !smp::AP_STARTUP_MAILBOX.matches(index, expected_apic_id) {
+        arch::stop_all_cpus();
+    }
+    let observed_apic_id = arch::current_local_apic_id().unwrap_or_else(|_| arch::stop_all_cpus());
+    if observed_apic_id != expected_apic_id {
+        arch::stop_all_cpus();
+    }
+    // SAFETY: this trampoline targets the AP slot and has already loaded the
+    // shared kernel root; IF remains disabled while its private descriptor
+    // tables are installed.
+    if unsafe { arch::initialize_application_processor(index) }.is_err() {
+        arch::stop_all_cpus();
+    }
+    // SAFETY: the BSP configured the common mode/base, and the trampoline made
+    // this AP's local mode agree before entering long mode.
+    if unsafe { arch::enable_and_initialize_application_processor_local_apic(expected_apic_id) }
+        .is_err()
+    {
+        arch::stop_all_cpus();
+    }
+
+    // Interrupts are now routable, so the mutation lock may be contended by
+    // the BSP without deadlocking a future TLB IPI while this AP waits.
+    unsafe { asm!("sti", options(nomem, nostack)) };
+    let guard = smp::TLB_SHOOTDOWN
+        .lock_mutation()
+        .unwrap_or_else(|_| arch::stop_all_cpus());
+    let root: u64;
+    // SAFETY: this AP already runs under the shared kernel root; reloading CR3
+    // flushes all local translations before it becomes visible to shootdowns.
+    unsafe {
+        asm!("mov {}, cr3", out(reg) root, options(nomem, nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+        // Enable delivery before publishing Online while the global mutation
+        // gate still prevents the BSP from starting a shootdown.
+        asm!("sti", options(nomem, nostack));
+    }
+    // SAFETY: the current AP matched the registry/mailbox ID, has its private
+    // interrupt state and Local APIC installed, and holds the global gate
+    // after a full local TLB flush.
+    if unsafe { smp::CPU_REGISTRY.mark_online(&guard, index, observed_apic_id) }.is_err() {
+        arch::stop_all_cpus();
+    }
+    drop(guard);
+    loop {
+        // Enable-and-halt is atomic so a shootdown IPI cannot be lost between
+        // checking the idle state and entering HLT.
+        unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
+    }
+}
+
 fn halt() -> ! {
     loop {
         unsafe { asm!("hlt", options(nomem, nostack)) };
@@ -377,6 +450,7 @@ fn activate_kernel_root(
     let mut io_apic_startup_count = 0usize;
     let mut enabled_apic_ids = [u32::MAX; acpi::MAX_MADT_PROCESSORS];
     let mut enabled_apic_count = 0usize;
+    let mut ap_states_ready = false;
     if info.flags & BOOT_INFO_HAS_ACPI_RSDP != 0 {
         match discover_acpi_madt(&mut prepared, info) {
             Ok(Some(madt)) => {
@@ -547,6 +621,64 @@ fn activate_kernel_root(
         None
     };
 
+    let ap_trampoline_ready = if enabled_apic_count > 1
+        && info.flags & BOOT_INFO_HAS_AP_TRAMPOLINE != 0
+    {
+        let address = info.ap_trampoline_address;
+        let root = prepared.root_frame();
+        let apic_mode = apic_startup.map(|(state, _)| {
+            if state.mode == apic::ApicMode::X2Apic {
+                apic::ApicMode::X2Apic
+            } else {
+                // A firmware-disabled local APIC is enabled in xAPIC mode by
+                // `enable_and_initialize_local_apic` after root activation.
+                apic::ApicMode::XApic
+            }
+        });
+        match (apic_startup, apic_mode) {
+            (Some((_, apic_base)), Some(mode))
+                if prepared.validate_writable_identity_page(address).is_ok() =>
+            {
+                // SAFETY: the UEFI map validated the low page as LoaderData,
+                // and the prepared root confirms a writable identity mapping.
+                match unsafe {
+                    arch::stage_ap_trampoline(address, root, nx_enabled, mode, apic_base)
+                } {
+                    Ok(()) => match prepared.protect_range(
+                        address,
+                        address + PAGE_SIZE,
+                        PageFlags::KERNEL_READ_ONLY,
+                    ) {
+                        Ok(()) => {
+                            serial::write(b"SMP: AP trampoline staged read-only at 0x");
+                            serial::write_hex(address);
+                            serial::write(b"; AP startup remains disabled\r\n");
+                            true
+                        }
+                        Err(_) => {
+                            serial::write(
+                                b"SMP: AP trampoline protection failed; startup disabled\r\n",
+                            );
+                            false
+                        }
+                    },
+                    Err(_) => {
+                        serial::write(b"SMP: AP trampoline staging failed; startup disabled\r\n");
+                        false
+                    }
+                }
+            }
+            _ => {
+                serial::write(
+                    b"SMP: AP trampoline identity mapping unavailable; startup disabled\r\n",
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+
     let source_root = prepared.source_root;
     let Some(info_end) = last_address(boot_info as u64, info.size as u64) else {
         return Err(MapError::InvalidRange);
@@ -557,8 +689,8 @@ fn activate_kernel_root(
     let Some(bitmap_end) = last_address(info.frame_bitmap_address, info.frame_bitmap_bytes) else {
         return Err(MapError::InvalidRange);
     };
-    let mut critical = [0u64; 41 + acpi::MAX_MADT_IO_APICS];
-    let mut critical_count = 40usize;
+    let mut critical = [0u64; 43 + acpi::MAX_MADT_IO_APICS];
+    let mut critical_count = 42usize;
     critical[0] = boot_info as u64;
     critical[1] = info_end;
     critical[2] = info.memory_map_address;
@@ -571,7 +703,11 @@ fn activate_kernel_root(
     critical[12..30].copy_from_slice(&arch::table_addresses());
     critical[30..32].copy_from_slice(&heap_addresses());
     critical[32..36].copy_from_slice(&allocator_addresses());
-    critical[36..40].copy_from_slice(&smp_state_addresses());
+    critical[36..42].copy_from_slice(&smp_state_addresses());
+    if ap_trampoline_ready {
+        critical[critical_count] = info.ap_trampoline_address;
+        critical_count += 1;
+    }
     match apic_startup {
         Some((state, address)) if state.mode != apic::ApicMode::X2Apic => {
             critical[critical_count] = address;
@@ -634,6 +770,7 @@ fn activate_kernel_root(
                                 b"SMP: per-CPU descriptor allocation failed; AP startup remains disabled\r\n",
                             );
                         } else {
+                            ap_states_ready = true;
                             serial::write(b"SMP: private GDT/TSS/IST prepared for APs: ");
                             serial::write_u64(prepared_ap_states as u64);
                             serial::write(b"; AP startup remains disabled\r\n");
@@ -667,7 +804,135 @@ fn activate_kernel_root(
             Err(_) => serial::write(b"I/O APIC initialization rejected or failed\r\n"),
         }
     }
+    if AP_STARTUP_ENABLED && ap_trampoline_ready && ap_states_ready {
+        match start_application_processors(info.ap_trampoline_address) {
+            Ok(started) => {
+                serial::write(b"SMP: application processors online: ");
+                serial::write_u64(started as u64);
+                serial::write(b"; total online: ");
+                serial::write_u64(smp::CPU_REGISTRY.online_count() as u64);
+                serial::write(b"\r\n");
+            }
+            Err(ApStartupError::NoReliableInvariantTsc) => serial::write(
+                b"SMP: no reliable invariant-TSC frequency; AP startup remains disabled\r\n",
+            ),
+            Err(
+                ApStartupError::TimingOverflow
+                | ApStartupError::InvalidTrampolineVector
+                | ApStartupError::InvalidApicDestination,
+            ) => serial::write(
+                b"SMP: invalid AP startup timing/vector; startup remains disabled\r\n",
+            ),
+        }
+    } else if ap_trampoline_ready && ap_states_ready {
+        serial::write(
+            b"SMP: AP trampoline and boot path prepared; startup awaits final QEMU validation\r\n",
+        );
+    }
     Ok((source_root, root))
+}
+
+fn start_application_processors(trampoline_address: u64) -> Result<usize, ApStartupError> {
+    let frequency_hz =
+        arch::invariant_tsc_frequency_hz().ok_or(ApStartupError::NoReliableInvariantTsc)?;
+    let init_delay = arch::tsc_ticks_for_microseconds(frequency_hz, 10_000)
+        .ok_or(ApStartupError::TimingOverflow)?;
+    let sipi_delay = arch::tsc_ticks_for_microseconds(frequency_hz, 200)
+        .ok_or(ApStartupError::TimingOverflow)?;
+    let startup_timeout = arch::tsc_ticks_for_microseconds(frequency_hz, 100_000)
+        .ok_or(ApStartupError::TimingOverflow)?;
+    let vector = u8::try_from(trampoline_address >> 12)
+        .map_err(|_| ApStartupError::InvalidTrampolineVector)?;
+    if vector == 0 {
+        return Err(ApStartupError::InvalidTrampolineVector);
+    }
+
+    let apic_mode =
+        arch::configured_local_apic_mode().ok_or(ApStartupError::InvalidApicDestination)?;
+    for index in 0..smp::CPU_REGISTRY.cpu_count() {
+        if smp::CPU_REGISTRY.state(index) != Some(smp::CpuState::Discovered) {
+            continue;
+        }
+        let target = apic::IpiTarget::ApicId(
+            smp::CPU_REGISTRY
+                .apic_id(index)
+                .ok_or(ApStartupError::InvalidApicDestination)?,
+        );
+        for kind in [apic::IpiKind::Init, apic::IpiKind::Startup { vector }] {
+            let command = apic::IpiCommand { kind, target };
+            let encoded = match apic_mode {
+                apic::ApicMode::XApic => apic::encode_xapic_ipi(command).map(|_| ()),
+                apic::ApicMode::X2Apic => apic::encode_x2apic_ipi(command).map(|_| ()),
+                apic::ApicMode::Disabled => Err(apic::IpiEncodingError::InvalidVector),
+            };
+            encoded.map_err(|_| ApStartupError::InvalidApicDestination)?;
+        }
+    }
+
+    let mut started = 0usize;
+    for index in 0..smp::CPU_REGISTRY.cpu_count() {
+        if smp::CPU_REGISTRY.state(index) != Some(smp::CpuState::Discovered) {
+            continue;
+        }
+        let apic_id = smp::CPU_REGISTRY
+            .begin_startup(index)
+            .unwrap_or_else(|_| arch::stop_all_cpus());
+        let stack_top = arch::application_processor_bootstrap_stack(index)
+            .unwrap_or_else(|_| arch::stop_all_cpus());
+        if stack_top == 0 || !stack_top.is_multiple_of(16) {
+            arch::stop_all_cpus();
+        }
+        smp::AP_STARTUP_MAILBOX.publish(index, apic_id, stack_top);
+        let target = apic::IpiTarget::ApicId(apic_id);
+        // SAFETY: BSP Local APIC is configured, IF is clear, the destination
+        // came from validated MADT inventory, and this is the only BSP ICR
+        // sender during the serialized startup phase.
+        if unsafe {
+            arch::send_local_apic_ipi(apic::IpiCommand {
+                kind: apic::IpiKind::Init,
+                target,
+            })
+        }
+        .is_err()
+        {
+            arch::stop_all_cpus();
+        }
+        arch::wait_for_tsc_ticks(init_delay);
+        if unsafe {
+            arch::send_local_apic_ipi(apic::IpiCommand {
+                kind: apic::IpiKind::Startup { vector },
+                target,
+            })
+        }
+        .is_err()
+        {
+            arch::stop_all_cpus();
+        }
+        arch::wait_for_tsc_ticks(sipi_delay);
+        if smp::CPU_REGISTRY.state(index) != Some(smp::CpuState::Online)
+            && unsafe {
+                arch::send_local_apic_ipi(apic::IpiCommand {
+                    kind: apic::IpiKind::Startup { vector },
+                    target,
+                })
+            }
+            .is_err()
+        {
+            arch::stop_all_cpus();
+        }
+
+        let started_at = arch::read_tsc_for_startup();
+        while smp::CPU_REGISTRY.state(index) != Some(smp::CpuState::Online) {
+            if arch::read_tsc_for_startup().wrapping_sub(started_at) >= startup_timeout {
+                // An AP may have loaded the shared root even if it failed to
+                // reach Online; halt all CPUs rather than reuse that state.
+                arch::stop_all_cpus();
+            }
+            core::hint::spin_loop();
+        }
+        started += 1;
+    }
+    Ok(started)
 }
 
 fn discover_acpi_madt(
@@ -728,7 +993,7 @@ fn allocator_addresses() -> [u64; 4] {
     ]
 }
 
-fn smp_state_addresses() -> [u64; 4] {
+fn smp_state_addresses() -> [u64; 6] {
     let registry_start = core::ptr::addr_of!(smp::CPU_REGISTRY) as u64;
     let shootdown_start = core::ptr::addr_of!(smp::TLB_SHOOTDOWN) as u64;
     [
@@ -736,5 +1001,9 @@ fn smp_state_addresses() -> [u64; 4] {
         registry_start + core::mem::size_of::<smp::CpuRegistry>() as u64 - 1,
         shootdown_start,
         shootdown_start + core::mem::size_of::<smp::TlbShootdown>() as u64 - 1,
+        core::ptr::addr_of!(smp::AP_STARTUP_MAILBOX) as u64,
+        core::ptr::addr_of!(smp::AP_STARTUP_MAILBOX) as u64
+            + core::mem::size_of::<smp::ApStartupMailbox>() as u64
+            - 1,
     ]
 }
