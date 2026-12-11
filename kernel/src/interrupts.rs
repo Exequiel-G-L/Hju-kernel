@@ -8,6 +8,10 @@ use crate::acpi::MadtInterruptOverride;
 const ISA_BUS_ID: u8 = 0;
 const ISA_IRQ_COUNT: u8 = 16;
 const MAX_IO_APIC_REDIRECTIONS: u16 = 120;
+pub const FIRST_DEVICE_VECTOR: u8 = 0x40;
+pub const LAST_DEVICE_VECTOR: u8 = 0xef;
+const DEVICE_VECTOR_COUNT: usize = (LAST_DEVICE_VECTOR - FIRST_DEVICE_VECTOR + 1) as usize;
+const VECTOR_BITMAP_WORDS: usize = DEVICE_VECTOR_COUNT.div_ceil(u64::BITS as usize);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InterruptPolarity {
@@ -40,6 +44,61 @@ pub enum InterruptRouteError {
     GsiRangeOverflow,
     OverlappingGsiRanges,
     GsiNotCovered,
+    InvalidVector,
+    DestinationOutOfRange,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VectorAllocationError {
+    Exhausted,
+    ReservedVector,
+    NotAllocated,
+}
+
+/// Fixed bitmap for device vectors, excluding exceptions, early kernel vectors
+/// and the 0xf0-0xff local-APIC/system range.
+pub struct VectorAllocator {
+    allocated: [u64; VECTOR_BITMAP_WORDS],
+}
+
+impl VectorAllocator {
+    pub const fn new() -> Self {
+        Self {
+            allocated: [0; VECTOR_BITMAP_WORDS],
+        }
+    }
+
+    pub fn allocate(&mut self) -> Result<u8, VectorAllocationError> {
+        for slot in 0..DEVICE_VECTOR_COUNT {
+            let word = slot / u64::BITS as usize;
+            let bit = 1u64 << (slot % u64::BITS as usize);
+            if self.allocated[word] & bit == 0 {
+                self.allocated[word] |= bit;
+                return Ok(FIRST_DEVICE_VECTOR + slot as u8);
+            }
+        }
+        Err(VectorAllocationError::Exhausted)
+    }
+
+    pub fn release(&mut self, vector: u8) -> Result<(), VectorAllocationError> {
+        if !(FIRST_DEVICE_VECTOR..=LAST_DEVICE_VECTOR).contains(&vector) {
+            return Err(VectorAllocationError::ReservedVector);
+        }
+        let slot = usize::from(vector - FIRST_DEVICE_VECTOR);
+        let word = slot / u64::BITS as usize;
+        let bit = 1u64 << (slot % u64::BITS as usize);
+        if self.allocated[word] & bit == 0 {
+            return Err(VectorAllocationError::NotAllocated);
+        }
+        self.allocated[word] &= !bit;
+        Ok(())
+    }
+}
+
+impl Default for VectorAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Resolve an ISA bus IRQ using its ACPI MADT override when present.
@@ -102,6 +161,34 @@ pub struct IoApicTarget {
     pub redirection_index: u16,
 }
 
+/// Build a redirection value that remains masked until the caller has
+/// installed an interrupt handler and explicitly enables the input.
+pub fn encode_masked_io_apic_route(
+    vector: u8,
+    destination_apic_id: u32,
+    polarity: InterruptPolarity,
+    trigger: InterruptTrigger,
+) -> Result<u64, InterruptRouteError> {
+    if !(FIRST_DEVICE_VECTOR..=LAST_DEVICE_VECTOR).contains(&vector) {
+        return Err(InterruptRouteError::InvalidVector);
+    }
+    if destination_apic_id > u32::from(u8::MAX) {
+        return Err(InterruptRouteError::DestinationOutOfRange);
+    }
+
+    let polarity_bit = match polarity {
+        InterruptPolarity::ActiveHigh => 0,
+        InterruptPolarity::ActiveLow => 1 << 13,
+    };
+    let trigger_bit = match trigger {
+        InterruptTrigger::Edge => 0,
+        InterruptTrigger::Level => 1 << 15,
+    };
+    let low = u64::from(vector) | (1 << 16) | polarity_bit | trigger_bit;
+    let high = u64::from(destination_apic_id) << 56;
+    Ok(high | low)
+}
+
 /// Find the controller and redirection index for one GSI after checking that
 /// all advertised controller ranges are bounded and disjoint.
 pub fn locate_io_apic_target(
@@ -151,8 +238,9 @@ pub fn locate_io_apic_target(
 #[cfg(test)]
 mod tests {
     use super::{
-        InterruptPolarity, InterruptRouteError, InterruptTrigger, IoApicGsiRange,
-        locate_io_apic_target, resolve_isa_irq,
+        FIRST_DEVICE_VECTOR, InterruptPolarity, InterruptRouteError, InterruptTrigger,
+        IoApicGsiRange, LAST_DEVICE_VECTOR, VectorAllocationError, VectorAllocator,
+        encode_masked_io_apic_route, locate_io_apic_target, resolve_isa_irq,
     };
     use crate::acpi::MadtInterruptOverride;
 
@@ -296,6 +384,60 @@ mod tests {
                 u32::MAX,
             ),
             Err(InterruptRouteError::GsiRangeOverflow)
+        );
+    }
+
+    #[test]
+    fn vector_allocator_uses_only_device_vectors_and_reuses_released_slots() {
+        let mut allocator = VectorAllocator::new();
+        let vectors: std::vec::Vec<_> =
+            (0..usize::from(LAST_DEVICE_VECTOR - FIRST_DEVICE_VECTOR + 1))
+                .map(|_| allocator.allocate().unwrap())
+                .collect();
+        assert_eq!(vectors[0], FIRST_DEVICE_VECTOR);
+        assert_eq!(vectors.last().copied(), Some(LAST_DEVICE_VECTOR));
+        assert_eq!(allocator.allocate(), Err(VectorAllocationError::Exhausted));
+        assert_eq!(allocator.release(FIRST_DEVICE_VECTOR), Ok(()));
+        assert_eq!(allocator.allocate(), Ok(FIRST_DEVICE_VECTOR));
+        assert_eq!(allocator.release(FIRST_DEVICE_VECTOR), Ok(()));
+        assert_eq!(
+            allocator.release(FIRST_DEVICE_VECTOR),
+            Err(VectorAllocationError::NotAllocated)
+        );
+        assert_eq!(
+            allocator.release(0xff),
+            Err(VectorAllocationError::ReservedVector)
+        );
+    }
+
+    #[test]
+    fn masked_route_encodes_vector_electrical_mode_and_destination() {
+        assert_eq!(
+            encode_masked_io_apic_route(
+                0x40,
+                2,
+                InterruptPolarity::ActiveLow,
+                InterruptTrigger::Level,
+            ),
+            Ok(0x0200_0000_0001_a040)
+        );
+        assert_eq!(
+            encode_masked_io_apic_route(
+                0xff,
+                0,
+                InterruptPolarity::ActiveHigh,
+                InterruptTrigger::Edge,
+            ),
+            Err(InterruptRouteError::InvalidVector)
+        );
+        assert_eq!(
+            encode_masked_io_apic_route(
+                0x40,
+                256,
+                InterruptPolarity::ActiveHigh,
+                InterruptTrigger::Edge,
+            ),
+            Err(InterruptRouteError::DestinationOutOfRange)
         );
     }
 }

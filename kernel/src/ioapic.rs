@@ -8,6 +8,7 @@ pub const IOAPIC_REG_VERSION: u8 = 0x01;
 pub const IOAPIC_REG_REDIR_BASE: u16 = 0x10;
 pub const IOAPIC_REDIR_MASKED: u32 = 1 << 16;
 const IOAPIC_MAX_REDIR_ENTRY: u8 = 119;
+const IOAPIC_REDIR_ALLOWED_LOW: u32 = 0xff | (1 << 13) | (1 << 15) | IOAPIC_REDIR_MASKED;
 
 /// Access to one I/O APIC's index/data register pair.
 ///
@@ -24,6 +25,8 @@ pub enum IoApicInitError {
     InvalidBaseAddress,
     InvalidVersion,
     UnsupportedRedirectionCount,
+    InvalidRedirectionIndex,
+    InvalidRedirectionValue,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,11 +71,52 @@ pub fn mask_all_redirections<R: IoApicRegisters>(
     })
 }
 
+/// Program one redirection entry while keeping it masked throughout the update.
+pub fn program_masked_redirection<R: IoApicRegisters>(
+    registers: &mut R,
+    redirection_index: u16,
+    value: u64,
+) -> Result<(), IoApicInitError> {
+    if redirection_index > u16::from(IOAPIC_MAX_REDIR_ENTRY) {
+        return Err(IoApicInitError::InvalidRedirectionIndex);
+    }
+    let version_register = registers.read(IOAPIC_REG_VERSION);
+    let version = version_register as u8;
+    if version == 0 || version == u8::MAX {
+        return Err(IoApicInitError::InvalidVersion);
+    }
+    let max_redirection_entry = ((version_register >> 16) & 0xff) as u8;
+    if max_redirection_entry > IOAPIC_MAX_REDIR_ENTRY {
+        return Err(IoApicInitError::UnsupportedRedirectionCount);
+    }
+    if redirection_index > u16::from(max_redirection_entry) {
+        return Err(IoApicInitError::InvalidRedirectionIndex);
+    }
+    let low = value as u32;
+    let high = (value >> 32) as u32;
+    let vector = (low & 0xff) as u8;
+    if low & !IOAPIC_REDIR_ALLOWED_LOW != 0
+        || low & IOAPIC_REDIR_MASKED == 0
+        || !(0x40..=0xef).contains(&vector)
+        || high & 0x00ff_ffff != 0
+    {
+        return Err(IoApicInitError::InvalidRedirectionValue);
+    }
+
+    let low_register = IOAPIC_REG_REDIR_BASE + redirection_index * 2;
+    let high_register = low_register + 1;
+    let old_low = registers.read(low_register as u8);
+    registers.write(low_register as u8, old_low | IOAPIC_REDIR_MASKED);
+    registers.write(high_register as u8, high);
+    registers.write(low_register as u8, low | IOAPIC_REDIR_MASKED);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        IOAPIC_REG_ID, IOAPIC_REG_REDIR_BASE, IOAPIC_REG_VERSION, IoApicInitError, IoApicRegisters,
-        mask_all_redirections,
+        IOAPIC_REDIR_MASKED, IOAPIC_REG_ID, IOAPIC_REG_REDIR_BASE, IOAPIC_REG_VERSION,
+        IoApicInitError, IoApicRegisters, mask_all_redirections, program_masked_redirection,
     };
     use std::vec::Vec;
 
@@ -155,5 +199,49 @@ mod tests {
             Err(IoApicInitError::UnsupportedRedirectionCount)
         );
         assert!(unsupported.writes.is_empty());
+    }
+
+    #[test]
+    fn programs_route_with_old_entry_masked_until_new_value_is_complete() {
+        let mut apic = FakeIoApic::new(0x20, 23);
+        let low_register = (IOAPIC_REG_REDIR_BASE + 2 * 2) as u8;
+        apic.registers[usize::from(low_register)] = 0x45;
+        let route = 0x0200_0000_0001_a040;
+
+        assert_eq!(program_masked_redirection(&mut apic, 2, route), Ok(()));
+        assert_eq!(
+            apic.writes,
+            [
+                (low_register, 0x0001_0045),
+                (low_register + 1, 0x0200_0000),
+                (low_register, 0x0001_a040),
+            ]
+        );
+        assert_eq!(
+            apic.registers[usize::from(low_register)] & IOAPIC_REDIR_MASKED,
+            IOAPIC_REDIR_MASKED
+        );
+    }
+
+    #[test]
+    fn rejects_unmasked_or_out_of_range_redirection_updates() {
+        let mut apic = FakeIoApic::new(0x20, 23);
+        assert_eq!(
+            program_masked_redirection(&mut apic, 120, 0x0001_0040),
+            Err(IoApicInitError::InvalidRedirectionIndex)
+        );
+        assert_eq!(
+            program_masked_redirection(&mut apic, 24, 0x0001_0040),
+            Err(IoApicInitError::InvalidRedirectionIndex)
+        );
+        assert_eq!(
+            program_masked_redirection(&mut apic, 0, 0x0000_0040),
+            Err(IoApicInitError::InvalidRedirectionValue)
+        );
+        assert_eq!(
+            program_masked_redirection(&mut apic, 0, 0x0001_00ff),
+            Err(IoApicInitError::InvalidRedirectionValue)
+        );
+        assert!(apic.writes.is_empty());
     }
 }
